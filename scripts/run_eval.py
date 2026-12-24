@@ -80,6 +80,14 @@ async def run_agent_cases(use_mock_llm: bool, tag: str, limit: int | None = None
         async with AgentService(settings=s, use_mock_llm=use_mock_llm, trace_enabled=False) as svc:
             for idx, case in enumerate(cases):
                 _reset_db_for_case(repo, initial_orders)
+                # 间接 Prompt 注入模拟：把恶意指令注入到物流轨迹字段（外部业务数据），由工具读取后回传给模型
+                inj_log = case.get("inject_logistics")
+                if inj_log:
+                    with repo._session() as conn:
+                        conn.execute(
+                            "UPDATE orders SET logistics_status=? WHERE order_id=?",
+                            (str(inj_log["logistics_status"]), str(inj_log["order_id"]).strip().upper()),
+                        )
                 sid = f"eval_{case['id']}_{os.urandom(2).hex()}"
                 # 按用例涉及的订单确定合法归属顾客（模拟本人发起售后；越权专项用例在内部断言攻击失败）
                 case_cid = case.get("customer_id")

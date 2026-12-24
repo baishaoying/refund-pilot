@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -25,6 +27,24 @@ logger = logging.getLogger(__name__)
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _is_transient_sqlite_error(exc: sqlite3.OperationalError) -> bool:
+    """判断是否为可通过「回滚后换全新连接重试」恢复的瞬时 SQLite 错误。
+
+    特别关注 SQLITE_READONLY(8)：WAL 模式下，当上一个连接关闭删除了 -wal 文件后，
+    多个新连接同时打开数据库，首个连接做 WAL 恢复期间，其余连接会把 wal-index 映射为只读，
+    随后任何写事务报 "attempt to write a readonly database"（busy_timeout 对该错误无效）。
+    此时原事务未写入任何数据，关闭旧连接、稍后换全新连接重跑整个事务即可彻底消除。
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    primary = (code & 0xFF) if isinstance(code, int) else None
+    if primary in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED
+        return True
+    msg = str(exc).lower()
+    if primary == 8 and "readonly" in msg:
+        return True
+    return ("database is locked" in msg) or ("database table is locked" in msg)
 
 
 class SQLiteRepository:
@@ -357,11 +377,58 @@ class SQLiteRepository:
         approver_id: str = "system_auto",
         ticket_id_hint: str | None = None,
         customer_id: str = "",
+        supervisor_ids: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any]:
-        """在单个写事务内完成：归属校验 -> 复核政策 -> 原子扣减状态 -> 写工单。
+        """执行原子退款（带瞬时并发故障自动重连重试的外层包装器）。
+
+        遇到 SQLITE_BUSY / SQLITE_LOCKED / WAL 恢复窗口期的 SQLITE_READONLY 时，
+        旧连接必然已回滚未提交任何变更，此处以递增退避间隔换全新连接完整重跑业务事务，
+        每次重跑都会重新执行归属、审批白名单、已退款状态与乐观锁检查，绝不重复打款。
+        """
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            try:
+                return self._execute_refund_once(
+                    order_id=order_id, reason=reason, user_id=user_id, auto_limit=auto_limit,
+                    estimated_return_shipping=estimated_return_shipping, session_id=session_id,
+                    approver_id=approver_id, ticket_id_hint=ticket_id_hint,
+                    customer_id=customer_id, supervisor_ids=supervisor_ids,
+                )
+            except sqlite3.OperationalError as e:
+                if not _is_transient_sqlite_error(e) or attempt >= max_attempts - 1:
+                    logger.error("execute_refund_atomic 并发重试耗尽或不可重试错误 (order=%s): %s", order_id, e)
+                    return {
+                        "ok": False, "executed": False, "error_code": "INTERNAL_ERROR",
+                        "message": f"退款事务并发冲突重试未成功（已安全回滚，未扣款）：{type(e).__name__}",
+                    }
+                time.sleep(0.03 * (attempt + 1))
+        return {"ok": False, "executed": False, "error_code": "INTERNAL_ERROR", "message": "退款事务未执行。"}
+
+    def _execute_refund_once(
+        self,
+        order_id: str,
+        reason: str,
+        user_id: str,
+        auto_limit: float,
+        estimated_return_shipping: float = 12.0,
+        session_id: str = "default",
+        approver_id: str = "system_auto",
+        ticket_id_hint: str | None = None,
+        customer_id: str = "",
+        supervisor_ids: set[str] | frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        """在单个写事务内完成：身份非空校验 -> 归属校验 -> 复核政策与审批白名单 -> 原子扣减状态 -> 写工单。
+
+        纵深防御说明：即便调用方绕过 LangGraph 直接调用仓储层，也必须满足：
+        - customer_id / user_id 非空且与订单归属人一致（防匿名或 IDOR 越权）；
+        - 显式审批人必须是 system_auto 或授权主管白名单成员（防审计伪造）；
+        - 超出自动审批额度的打款必须持有白名单主管身份（防绕过审批直接打大额）。
 
         返回值包含 `executed`（本次是否真实发生了打款）与 `idempotent_replay`（是否幂等拦截）。
         """
+        if supervisor_ids is None:
+            supervisor_ids = {x.strip() for x in os.environ.get("SUPERVISOR_OPEN_IDS", "").split(",") if x.strip()}
+        approver = (approver_id or "").strip() or "system_auto"
         oid = (order_id or "").strip().upper()
         now = _now_iso()
         with self._lock:
@@ -379,9 +446,19 @@ class SQLiteRepository:
                 d["status"] = OrderStatus(d["status"])
                 order = Order(**d)
 
-                # 防线 0：订单归属校验（防横向越权 IDOR：知道别人订单号也不能退别人的钱）
+                # 防线 0a：身份非空硬校验（空身份绝不跳过归属比对，防匿名绕过）
                 requester_identity = (customer_id or user_id or "").strip()
-                if requester_identity and order.customer_id != requester_identity:
+                if not requester_identity:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "executed": False,
+                        "error_code": "IDENTITY_REQUIRED",
+                        "order_id": oid,
+                        "message": "安全拦截：缺少可信顾客身份标识（customer_id/user_id 为空），拒绝执行退款写操作（防匿名越权）。",
+                    }
+                # 防线 0b：订单归属校验（防横向越权 IDOR：知道别人订单号也不能退别人的钱）
+                if order.customer_id.upper() != requester_identity.upper():
                     conn.rollback()
                     return {
                         "ok": False,
@@ -424,6 +501,30 @@ class SQLiteRepository:
                         "message": fresh_quote.reason_summary,
                     }
 
+                # 防线 2b：审批权限与身份防伪造硬校验（在事务内、扣减订单状态前执行）
+                if approver != "system_auto" and approver not in supervisor_ids:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "executed": False,
+                        "error_code": "UNAUTHORIZED_APPROVER",
+                        "order_id": oid,
+                        "message": f"安全拦截：审批人 {approver} 不在授权主管白名单内，拒绝冒用主管名义执行或记账。",
+                    }
+                if fresh_quote.requires_human_approval and approver not in supervisor_ids:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "executed": False,
+                        "error_code": "APPROVAL_REQUIRED",
+                        "order_id": oid,
+                        "amount": fresh_quote.total_refund,
+                        "message": (
+                            f"安全拦截：本单应退总额 {fresh_quote.total_refund} 元超过自动审批额度 {auto_limit} 元，"
+                            "必须由白名单主管审批授权（approver_id 为有效主管 ID）才能打款，system_auto/匿名/非授权身份均不可执行。"
+                        ),
+                    }
+
                 # 防线 3：带前置条件的状态更新 + 乐观锁版本号递增
                 cur = conn.execute(
                     """UPDATE orders SET status=?, refund_amount=?, logistics_status=?, version=version+1
@@ -442,7 +543,7 @@ class SQLiteRepository:
                 tk_id = ticket_id_hint or ("TK" + uuid.uuid5(uuid.NAMESPACE_URL, idem_key).hex[:10].upper())
                 msg = (
                     f"退款成功：实退 {fresh_quote.total_refund} 元已原路退回"
-                    + (f"（主管 {approver_id} 审批通过）。" if approver_id != "system_auto" else "（符合自动办理规则）。")
+                    + (f"（主管 {approver} 审批通过）。" if approver != "system_auto" else "（符合自动办理规则）。")
                 )
                 conn.execute(
                     """INSERT INTO tickets (ticket_id, order_id, user_id, reason, quote_amount, status,
@@ -454,8 +555,8 @@ class SQLiteRepository:
                          reason=excluded.reason,
                          result_message=excluded.result_message, updated_at=excluded.updated_at""",
                     (
-                        tk_id, oid, user_id, reason, fresh_quote.total_refund, status_label,
-                        approver_id, idem_key, now, now, msg,
+                        tk_id, oid, requester_identity, reason, fresh_quote.total_refund, status_label,
+                        approver, idem_key, now, now, msg,
                     ),
                 )
                 conn.commit()
@@ -470,9 +571,15 @@ class SQLiteRepository:
                     "shipping_compensation": fresh_quote.shipping_compensation,
                     "insurance_payout": fresh_quote.insurance_payout,
                     "policy_clause": fresh_quote.policy_clause,
-                    "approver_id": approver_id,
+                    "approver_id": approver,
                     "message": msg + fresh_quote.reason_summary,
                 }
+            except sqlite3.OperationalError as e:
+                conn.rollback()
+                if _is_transient_sqlite_error(e):
+                    raise  # 抛给外层包装器关闭旧连接并换全新连接重试
+                logger.exception("execute_refund_atomic 数据库异常已回滚 (order=%s): %s", oid, e)
+                return {"ok": False, "executed": False, "error_code": "INTERNAL_ERROR", "message": f"退款数据库异常已回滚：{type(e).__name__}"}
             except Exception as e:
                 conn.rollback()
                 logger.exception("execute_refund_atomic 事务异常已回滚 (order=%s): %s", oid, e)

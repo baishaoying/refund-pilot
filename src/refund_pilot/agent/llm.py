@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_openai import ChatOpenAI
 
+from refund_pilot.agent.tool_guard import unwrap_tool_output
 from refund_pilot.config import Settings, get_settings
 
 
@@ -89,6 +90,7 @@ class OfflineScriptedChatModel(BaseChatModel):
             if isinstance(m, ToolMessage):
                 called_names.append(m.name or "")
                 raw = m.content if isinstance(m.content, str) else json.dumps(m.content, ensure_ascii=False)
+                raw = unwrap_tool_output(raw)
                 try:
                     parsed = json.loads(raw)
                     if isinstance(parsed, dict):

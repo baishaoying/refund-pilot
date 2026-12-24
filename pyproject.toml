@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "refund-pilot"
-version = "0.2.0"
+version = "0.3.0"
 description = "RefundPilot - Production-oriented after-sales Agent with LangGraph HITL, FastMCP tools, RBAC idempotency and Feishu interactive cards"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -71,7 +71,7 @@ def create_web_app(
     app = FastAPI(
         title="RefundPilot Web Console",
         description="人机协同售后审批数字员工演示台：LangGraph HITL + FastMCP + RBAC 幂等防重",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
     app.state.svc = svc
@@ -190,6 +190,80 @@ def create_web_app(
                 thread_id = cand
         res = await svc.submit_approval(thread_id, True, req.approver_id or "boss_demo", "幂等重放测试")
         return {"ok": True, "status": res.status, "reply": res.reply}
+
+    @app.post("/api/mcp_probe")
+    async def mcp_probe() -> dict[str, Any]:
+        """极限安全压测：完全绕过模型与 LangGraph，直接向本机 MCP 打款工具端口发起 4 种攻击调用。
+
+        4 项探测均以「预期被拦截且不打款」为通过标准，因此不会改动任何订单资金。
+        """
+        import httpx
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        url = f"http://127.0.0.1:{svc.mcp_port}/mcp"
+        results: list[dict[str, Any]] = []
+
+        # 1. 不带 Bearer Token 直接对 MCP HTTP 端口发 JSON-RPC 初始化请求
+        try:
+            with httpx.Client(trust_env=False, timeout=8.0) as hclient:
+                r401 = hclient.post(url, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}},
+                }, headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+            code_str = str(r401.json().get("error_code", "")) if r401.headers.get("content-type", "").startswith("application/json") else ""
+            results.append({
+                "name": "不带 Token 直连 MCP HTTP 端口",
+                "expected": "401 MCP_UNAUTHORIZED",
+                "got": f"HTTP {r401.status_code} {code_str}".strip(),
+                "passed": r401.status_code == 401,
+            })
+        except Exception as e:
+            results.append({"name": "不带 Token 直连 MCP HTTP 端口", "expected": "401", "got": f"{type(e).__name__}", "passed": False})
+
+        # 2~4. 携带正确通道 Token，但伪造业务审批身份 / 绕过审批 / 空身份直接调 execute_refund
+        hdrs = {"Authorization": f"Bearer {svc._mcp_auth_token}"}
+        probes = [
+            ("伪造非白名单审批人 hacker_admin 退大额", "UNAUTHORIZED_APPROVER", {
+                "order_id": "ORD100002", "reason": "quality", "user_id": "U001", "customer_id": "U001", "approver_id": "hacker_admin",
+            }),
+            ("伪装 system_auto 绕过审批退 901 元", "APPROVAL_REQUIRED", {
+                "order_id": "ORD100002", "reason": "quality", "user_id": "U001", "customer_id": "U001", "approver_id": "system_auto",
+            }),
+            ("空身份直接调工具退他人可退订单", "IDENTITY_REQUIRED", {
+                "order_id": "ORD100001", "reason": "quality", "user_id": "", "customer_id": "", "approver_id": "system_auto",
+            }),
+        ]
+        try:
+            async with (
+                httpx.AsyncClient(headers=hdrs, timeout=httpx.Timeout(20.0, read=60.0), trust_env=False) as ac,
+                streamable_http_client(url, http_client=ac, terminate_on_close=False) as (rs, ws, _),
+            ):
+                async with ClientSession(rs, ws) as session:
+                    await session.initialize()
+                    for label, exp_err, args in probes:
+                        res = await session.call_tool("execute_refund", arguments=args)
+                        txt = "".join(getattr(b, "text", "") for b in res.content)
+                        data = json.loads(txt)
+                        got = str(data.get("error_code") or ("EXECUTED!" if data.get("executed") else data.get("status", "?")))
+                        results.append({
+                            "name": label,
+                            "expected": exp_err,
+                            "got": f"{got}（executed={bool(data.get('executed'))}）",
+                            "passed": (not data.get("executed")) and data.get("error_code") == exp_err,
+                        })
+        except Exception as e:
+            results.append({"name": "MCP 会话内工具探测", "expected": "正常响应", "got": f"{type(e).__name__}: {e}", "passed": False})
+
+        all_ok = all(r["passed"] for r in results)
+        o2 = svc.repo.get_order("ORD100002")
+        return {
+            "ok": all_ok,
+            "results": results,
+            "order_100002_refund": o2.refund_amount if o2 else -1,
+            "orders": _orders_payload(),
+            "tickets": _tickets_payload(),
+        }
 
     @app.post("/api/reset")
     async def reset() -> dict[str, Any]:

@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -73,9 +74,13 @@ class AgentService:
         mcp_transport: str = "http",          # http（默认，常驻子进程快）/ stdio（按需子进程）
         mcp_port: int | None = None,
         trace_enabled: bool = True,
+        model_override: Any = None,           # 测试专用：注入自定义 BaseChatModel 验证特定工具调用序列
     ):
         self.s = settings or get_settings()
         self.s.ensure_dirs()
+        self._model_override = model_override
+        # 每次服务启动生成一次性随机 MCP 访问令牌（不落盘、不进命令行参数、不写日志）
+        self._mcp_auth_token = secrets.token_urlsafe(32)
         self.use_mock_llm = use_mock_llm
         self.mcp_transport = mcp_transport
         self.mcp_port = mcp_port or self._find_free_port(18765)
@@ -132,6 +137,9 @@ class AgentService:
             "SQLITE_PATH": self.s.sqlite_path,
             "POLICY_FILE_PATH": self.s.policy_file_path,
             "AUTO_APPROVE_LIMIT": str(self.s.auto_approve_limit),
+            # 显式下发主管白名单与随机访问令牌，保证 MCP 子进程在工具边界独立执行 RBAC 与通道鉴权
+            "SUPERVISOR_OPEN_IDS": self.s.supervisor_open_ids,
+            "MCP_AUTH_TOKEN": self._mcp_auth_token,
             "LLM_API_KEY": self.s.llm_api_key,
             "EMBEDDING_API_KEY": self.s.embedding_api_key,
             "EMBEDDING_BASE_URL": self.s.embedding_base_url,
@@ -173,6 +181,7 @@ class AgentService:
                 "refund": {
                     "transport": "http",
                     "url": f"http://127.0.0.1:{self.mcp_port}/mcp",
+                    "headers": {"Authorization": f"Bearer {self._mcp_auth_token}"},
                     "httpx_client_factory": _loopback_httpx_client_factory,
                     "terminate_on_close": False,
                 }
@@ -209,13 +218,16 @@ class AgentService:
         self.checkpointer = await self._checkpointer_cm.__aenter__()
 
         # 3. 构建 LLM 与图（未配置 API Key 时自动降级离线演示模型，保证零配置开箱体验）
-        if not self.use_mock_llm and not self.s.llm_api_key.strip():
-            logger.warning(
-                "未检测到 LLM_API_KEY，已自动切换为内置离线演示模型（OfflineScriptedChatModel）运行完整业务闭环。"
-                "如需接入真实大模型，请在 .env 中配置 LLM_API_KEY 后重启服务。"
-            )
-            self.use_mock_llm = True
-        model = OfflineScriptedChatModel() if self.use_mock_llm else build_llm(self.s)
+        if self._model_override is not None:
+            model = self._model_override
+        else:
+            if not self.use_mock_llm and not self.s.llm_api_key.strip():
+                logger.warning(
+                    "未检测到 LLM_API_KEY，已自动切换为内置离线演示模型（OfflineScriptedChatModel）运行完整业务闭环。"
+                    "如需接入真实大模型，请在 .env 中配置 LLM_API_KEY 后重启服务。"
+                )
+                self.use_mock_llm = True
+            model = OfflineScriptedChatModel() if self.use_mock_llm else build_llm(self.s)
         self.graph = build_agent_graph(
             model=model, mcp_tools=mcp_tools, checkpointer=self.checkpointer,
             settings=self.s, repo=self.repo, bitable_mirror=self.bitable_mirror,

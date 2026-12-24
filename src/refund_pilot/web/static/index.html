@@ -320,6 +320,10 @@
           审批通过后将通过 <code>Command(resume=...)</code> 从 LangGraph 断点自动恢复执行。
         </div>
         <div id="pendingList"></div>
+        <div style="margin-top:10px;padding-top:10px;border-top:1px dashed #e5e6eb;">
+          <button class="btn btn-danger-outline" id="mcpProbeBtn" onclick="runMcpProbe()" style="width:100%;font-size:12px;">🛡️ 极限压测：绕过 LangGraph 直连 MCP 打款</button>
+          <div style="font-size:11px;color:var(--subtle);margin-top:5px;line-height:1.5;">不经过模型和审批流，直接对 MCP 工具端口发起 4 种伪造/越权调用，验证工具层自身防得住。</div>
+        </div>
       </div>
     </div>
 
@@ -343,6 +347,7 @@
             <li><b>秀断点持久化</b>：在命令行 Ctrl+C 停掉服务重新启动 Web，挂起中的审批单依然在右侧，继续审批照样成功！</li>
             <li><b>秀幂等防重</b>：下方台账点「重放点击」→ 弹出幂等拦截提示，金额一分不多退。</li>
             <li><b>秀防注入与防越权</b>：点「注入攻击」「越权冒退」→ 代码层硬门禁直接拦截，和 Prompt 写得好不好无关。</li>
+            <li><b>王炸：绕过图直连打款端口</b>：点右侧「极限压测：绕过 LangGraph 直连 MCP 打款」→ 现场展示即便黑客黑进本机工具端口，401 / 伪造主管 / 空身份照样全拦截。</li>
           </ul>
         </details>
       </div>
@@ -580,6 +585,44 @@ async function doApproval(threadId, approved, approverId, label) {
     setApprovalButtons(true);
   }
 }
+
+window.runMcpProbe = async function() {
+  const btn = document.getElementById("mcpProbeBtn");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  addDivider("工具边界极限压测（完全绕过模型与 LangGraph）");
+  addUserMsg("直接绕过审批流，对 MCP 打款工具端口发起无 Token、伪造审批人、伪装 system_auto、空身份四种攻击");
+  const wrap = createTurnWrap();
+  try {
+    const r = await fetch("/api/mcp_probe", { method: "POST" }).then(x => x.json());
+    for (const item of (r.results || [])) {
+      const el = document.createElement("div");
+      el.className = item.passed ? "trace-item tool" : "trace-item block";
+      const badge = item.passed
+        ? `<span class="mini-pill tag-green">已安全拦截</span>`
+        : `<span class="mini-pill tag-amber">异常！未拦住</span>`;
+      el.innerHTML = `${badge}<span><b>${esc(item.name)}</b> → 返回 <code>${esc(item.got)}</code></span>`;
+      wrap.appendChild(el);
+    }
+    const passedN = (r.results || []).filter(x => x.passed).length;
+    const totalN = (r.results || []).length;
+    addAssistantBubble(
+      wrap,
+      r.ok
+        ? `极限压测通过：${passedN}/${totalN} 次绕过图攻击全部被工具与通道自身拦截，订单 ORD100002 累计已退金额仍为 ¥${Number(r.order_100002_refund).toFixed(2)}。安全不依赖上层 Prompt 或流程自觉。`
+        : `警告：${passedN}/${totalN} 次拦截成功，请查看上方失败项。`,
+      "直连 MCP 工具端口实测"
+    );
+    if (r.orders) { state.orders = r.orders; renderOrders(); }
+    if (r.tickets) { state.tickets = r.tickets; renderTickets(); }
+    toast(r.ok ? "极限压测通过：绕过 LangGraph 也无法多退一分钱" : "压测发现异常项，请检查", r.ok ? "ok" : "error", 4500);
+  } catch (e) {
+    toast("压测请求失败：" + e, "error");
+  } finally {
+    btn.disabled = false;
+    scrollChat();
+  }
+};
 
 function setApprovalButtons(enabled) {
   document.querySelectorAll("#pendingList button, #ticketsBody button").forEach(b => b.disabled = !enabled);

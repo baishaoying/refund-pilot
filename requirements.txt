@@ -1,4 +1,4 @@
-# 可复现安装的精确锁定版本（均经过本地 22 项测试与端到端验证）。
+# 可复现安装的精确锁定版本（均经过本地 29 项测试与端到端验证）。
 # 日常使用推荐：pip install -e ".[dev]"（使用 pyproject.toml 中的版本区间约束）。
 # 注意：mcp 必须 <2.0.0（mcp 2.x 移除了 mcp.shared.context.RequestContext）。
 mcp==1.30.0

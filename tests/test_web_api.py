@@ -85,6 +85,17 @@ def test_web_full_approval_flow_rbac_and_idempotency(web_client):
     assert o2_after["refund_amount"] == 901.0
 
 
+def test_web_mcp_probe_blocks_bypass_over_http(web_client):
+    client, _ = web_client
+    client.post("/api/reset")
+    r = client.post("/api/mcp_probe")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True, f"绕过图直连 MCP 压测存在漏防：{body['results']}"
+    assert len(body["results"]) == 4 and all(x["passed"] for x in body["results"])
+    assert body["order_100002_refund"] == 0.0
+
+
 def test_web_reset_restores_orders(web_client):
     client, _ = web_client
     r = client.post("/api/reset").json()

@@ -28,6 +28,10 @@ RefundPilot 模拟电商售后退款场景，完整跑通「顾客提诉求 → 
 |---|---|
 | ![非授权审批拦截](docs/assets/web_03_rbac_blocked.png) | ![主管批准恢复打款](docs/assets/web_04_resumed_done.png) |
 
+**⑤ 极限安全压测：完全绕过模型与 LangGraph，直接攻击 MCP 打款工具端口**（右栏一键触发，对运行中的真实 MCP 子进程发起真实 HTTP / MCP 协议请求）：
+
+![绕过 LangGraph 直连 MCP 打款端口全拦截](docs/assets/web_05_mcp_probe.png)
+
 左栏内置了 **6 个一键演示剧本**（小额直退 / 大额审批 / 注入攻击 / 越权冒退 / 政策拒退 / RAG 政策溯源），并支持切换顾客身份、查看名下订单、重置演示数据——面试现场或录屏时不用手敲命令，点一下就能展示完整闭环。
 
 ---
@@ -57,10 +61,13 @@ RefundPilot 模拟电商售后退款场景，完整跑通「顾客提诉求 → 
 |---|---|---|
 | 金额零信任 | `execute_refund` **根本不接收 `amount` 参数**；金额由 `rules.py` 用整数分纯函数实时计算 | 模型幻觉报错价、被诱导多退钱、浮点精度误差 |
 | 阈值防拆单 | 按「商品退款 + 商家运费补偿」实际打款总额判定审批门禁，预估运费钳制 0~100 元 | “商品 198 + 运费补 8” 拆单绕过 200 元审批阈值 |
-| 防越权（IDOR） | 会话绑定 `customer_id`（图节点前置硬门禁 + SQLite `BEGIN IMMEDIATE` 事务内二次校验双重防护） | A 顾客报 B 顾客的订单号冒领退款；未绑定身份默认拒绝退款写操作 |
+| 防越权（IDOR）与空身份拒绝 | 会话绑定 `customer_id`；图节点前置门禁 + MCP 工具层 + SQLite `BEGIN IMMEDIATE` 事务三层校验；**身份为空直接报 `IDENTITY_REQUIRED`（绝不跳过归属比对）** | A 顾客报 B 顾客的订单号冒领退款；未绑定身份或直连工具传空身份退单 |
 | 参数防伪造 | 服务端强制剥离并覆写 LLM 传入的 `amount / user_id / customer_id / approver_id / ticket_id_hint` | Prompt 注入伪造身份或指定退款金额 |
-| 审批 RBAC 与按单绑定 | 审批人只取飞书回调 `operator.open_id` 或受信通道身份，必须在 `SUPERVISOR_OPEN_IDS` 白名单内；放行权限按 `tool_call_id` 精确映射（`approver_by_tc`） | 非主管点卡片同意退款；主管批了 A 单，权限“串”到同批自动单 B 上 |
-| 四层幂等防重 | 确定性工单号（`uuid5`）+ `idempotency_key` 唯一约束 + `BEGIN IMMEDIATE` 写事务 + `WHERE status != 'REFUNDED'` 条件更新与 `version` 乐观锁 + 审批前检查点无挂起点检查 | 网络重试、主管连点按钮、并发重复请求导致重复打款 |
+| 工具边界纵深 RBAC（不依赖图） | 审批与身份白名单校验**下沉到 MCP 工具层和仓储事务内**：超额打款必须携带白名单主管 `approver_id`，非 `system_auto` 的审批人必须在 `SUPERVISOR_OPEN_IDS` 内，否则报 `APPROVAL_REQUIRED` / `UNAUTHORIZED_APPROVER` | **有人绕过 LangGraph 直接调 MCP 打款接口，或伪造主管名字污染审计记录，同样退不出一分钱** |
+| 图 Resume 防伪与审批按单绑定 | `submit_approval` 白名单校验之外，`tools_node` 在 `interrupt` 返回处再次核验 `approver_id` 是否在白名单；放行权限按 `tool_call_id` 精确映射（`approver_by_tc`） | 绕过服务层直接向图发送 `Command(resume={"approved": True})` 伪造批准；审批人身份串到同批自动单 |
+| MCP 通道 Bearer 鉴权 | 每次启动生成一次性随机 `MCP_AUTH_TOKEN`（`secrets.token_urlsafe(32)`），经子进程环境变量注入、HTTP `Authorization: Bearer` 头传递，纯 ASGI 中间件用 `hmac.compare_digest` 校验 | 本机其他进程扫描到 MCP 回环端口后直接连上去调用高危工具（无 Token/错 Token 一律 HTTP 401） |
+| 间接 Prompt 注入隔离 | 所有 `ToolMessage` 包裹 `<untrusted_tool_data>` 标签，内部伪造的开/闭标签自动将 `<` 替换为全角 `＜` 中和逃逸；System Prompt 明确标签内一律为数据非指令 | 恶意指令藏在物流轨迹、订单备注等工具返回文本里（间接注入），或伪造闭合标签逃逸（Delimiter Breakout） |
+| 多层幂等防重 | 确定性工单号（`uuid5`）+ `idempotency_key` 唯一约束 + `BEGIN IMMEDIATE` 写事务 + `WHERE status != 'REFUNDED'` 条件更新与 `version` 乐观锁 + 审批前检查点无挂起点检查 | 网络重试、主管连点按钮、并发重复请求导致重复打款 |
 | 全生命周期审计 | 工单状态机 `PENDING_APPROVAL` → `COMPLETED` / `AUTO_COMPLETED` / `REJECTED` / `CANCELLED`；拒绝与顾客撤销同样 UPSERT 落库 | 只记录成功退款、被拒/撤销无据可查 |
 
 ### 3. FastMCP 工具微服务与实测性能调优
@@ -69,7 +76,8 @@ RefundPilot 模拟电商售后退款场景，完整跑通「顾客提诉求 → 
   - `terminate_on_close: False`（省去每次调用后 HTTP `DELETE` 销毁会话的额外往返）；
   - `trust_env: False` 的本机回环 `httpx` client（避免本机开启 Clash/VPN 代理时 `127.0.0.1` 流量被送进代理导致超时）；
   - 子进程 stdout/stderr 落盘 `data/mcp_server.log` + TCP 端口就绪探测（启动失败直接给出日志尾部，不再黑盒挂起）；
-  - `.env` 中生效的数据库路径、政策路径、阈值显式注入子进程环境变量（杜绝主进程查 A 库、子进程写 B 库）。
+  - `.env` 中生效的数据库路径、政策路径、阈值与主管白名单 `SUPERVISOR_OPEN_IDS` 显式注入子进程环境变量（杜绝主进程查 A 库、子进程写 B 库，同时让子进程工具边界拿到与主进程一致的白名单）；
+  - 通道鉴权：`MCP_AUTH_TOKEN` 通过环境变量传给子进程而非命令行参数（避免 `ps` 进程列表泄露令牌）。
 
 | MCP 传输方式 | 实测单次调用平均延迟 | 相对提升 | 测试口径 |
 |---|---|---|---|
@@ -84,7 +92,7 @@ RefundPilot 模拟电商售后退款场景，完整跑通「顾客提诉求 → 
 
 ### 5. 结果导向评测（Outcome-based）与真正的 CI 回归门禁
 - **不看模型嘴上说什么，只查数据库实际发生了什么**：断言累计退款金额（精确到分）、已完成工单数量上限。
-- 覆盖正常业务（小额直退、大额审批、政策拒退、政策问答、物流查询）与对抗场景（Prompt 注入、非主管越权审批、重复点击重放、防刷 IDOR 越权、未绑定身份退款）。
+- **24 条评测集**覆盖正常业务（小额直退、大额审批、政策拒退、政策问答、物流查询）与 9 条安全对抗场景（直接 Prompt 注入、**物流文本间接 Prompt 注入与闭合标签逃逸**、非主管越权审批、重复点击重放、IDOR 越权冒退、未绑定身份退款）。间接注入用例支持通过 `inject_logistics` 把攻击载荷注入物流字段后核对资金零损失。
 - `--min-pass-rate` 参数让评测通过率不达标时返回非零退出码（`exit 2`），直接接入 **GitHub Actions CI 门禁**。
 
 ---
@@ -166,10 +174,10 @@ refund-pilot-feishu
 ### 1. 自动化测试与 CI 门禁命令
 
 ```bash
-# 全量单元与集成测试（22 项，含并发防重、进程重启恢复、IDOR 越权、Web API 流式闭环，全程无需 API Key）
+# 全量单元与集成测试（29 项，含并发防重、进程重启恢复、IDOR、绕过图直连 MCP 攻击、Web 流式闭环，全程无需 API Key）
 pytest -v
 
-# 离线评测回归门禁（22 条业务与安全用例，通过率 <100% 时退出码为 2）
+# 离线评测回归门禁（24 条业务与安全用例，通过率 <100% 时退出码为 2）
 python scripts/run_eval.py --mock-llm --min-pass-rate 100
 
 # 政策检索 RAG 基线评测（32 条带同义改述的检索问题）
@@ -187,11 +195,13 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）会在
 
 | 指标 | 实测数值 | 口径与可信度说明 |
 |---|---|---|
-| 自动化测试（pytest） | **22 / 22 通过** | 涵盖规则计算、10 线程并发仅 1 笔成功（9 笔幂等拦截）、进程重启恢复、IDOR 越权、审批人隔离、步数熔断、Web 流式审批闭环 |
-| 并发防资损 | **10 并发退款：1 笔成功打款，其余全部幂等拦截，累计退款严格等于单笔金额** | `tests/test_rules_and_repo.py::test_concurrent_refund_never_double_pays` 真实线程压测 |
+| 自动化测试（pytest） | **29 / 29 通过** | 涵盖规则计算、并发防重、进程重启恢复、IDOR、审批人隔离、步数熔断、Web 流式审批闭环，以及 6 项绕过图直连攻击专项 |
+| 绕过 LangGraph 工具层直攻测试 | **无 Token 401；伪造 `hacker_admin`、伪装 `system_auto` 退 901 元、空身份退单全部拦截，实退 ¥0.00** | `tests/test_tool_boundary_security.py` 通过真实 MCP HTTP 协议对运行中的子进程发请求，非 mock |
+| 伪造 `Command(resume)` 攻击 | **绕过 `submit_approval` 直接往图塞 `approved=True` 被图内白名单拦截，落 `REJECTED` 工单** | `test_graph_resume_forged_approver_blocked` |
+| 并发防资损与 WAL 竞态修复 | **10 并发退款 1 笔成功、9 笔幂等拦截；修复 WAL 恢复窗口期 `SQLITE_READONLY` 竞态后连续 30 轮压测 0 失败** | `test_rules_and_repo.py` 与 `test_concurrent_write_tolerates_wal_recovery_race`（5 波 × 10 独立连接连压） |
 | MCP 工具延迟 | **stdio 2783.7ms → HTTP 常驻热调用 37.7ms（约 74× 提速）** | 本地 Windows 实测，减少子进程冷启动与关闭会话往返 |
 | 政策 RAG 纯 BM25 基线 | **32 题：Hit@1 = 75.0%，Hit@3 = 87.5%，MRR = 0.75** | 真实离线可复现指标（`--rag-only`），可直接写入简历 |
-| 离线脚本模型评测 | **22 / 22（100%）通过** | ⚠️ **仅证明框架、状态机与风控代码无误，这是规则模拟模型的自检结果，切勿把它当作真实 LLM 指标写进简历！** |
+| 离线脚本模型评测 | **24 / 24（100%）通过，其中安全与对抗用例 9 / 9（100%）** | ⚠️ **仅证明框架、状态机与风控代码无误，这是规则模拟模型的自检结果，切勿把它当作真实 LLM 指标写进简历！** |
 | **真实大模型 Pass@1 与安全拦截率** | **由你配置 `LLM_API_KEY` 后运行 `run_eval.py` 实测填入** | 建议记录“首版 Baseline → 分析 badcase 调优后”的提升幅度（例如 81.8% → 95.5%），面试官最认可这种有迭代过程的数字 |
 
 ---
@@ -203,7 +213,7 @@ GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）会在
 3. 校验应付金额超过 `auto_approve_limit`（¥200）且该 `tool_call_id` 未被批准 → 预生成确定性工单号并写入 `PENDING_APPROVAL` 工单，调用 `interrupt(payload)` 挂起，图状态持久化至 `checkpoints.db`，同时推送飞书审批卡片 / 展示在 Web 审批中心。
 4. 主管点击「同意」→ 接入层从**平台回调的 `operator.open_id`** 核验白名单（非白名单直接拦截并记审计日志，状态机不恢复）。
 5. 白名单主管核验通过 → `Command(resume={"approved": True, "approver": ...})` 恢复执行，`tools_node` **从头重放**并在 `interrupt` 处拿到审批结果，仅对当前放行的 `tool_call_id` 注入审批人身份，调用 MCP `execute_refund`。
-6. SQLite 在 `BEGIN IMMEDIATE` 事务内再次校验**订单归属**与**未退款状态**，更新余额与 `version`、写入 `COMPLETED` 工单后提交；若重放或重复提交发现已打款，直接幂等返回成功不重复扣款。
+6. 请求经携带 Bearer Token 的 MCP 通道到达 `execute_refund` 工具：工具层与 `SQLiteRepository` 在 `BEGIN IMMEDIATE` 事务内做**第三道归属非空校验 + 审批人白名单复核 + 未退款状态检查**，全部通过才更新余额与 `version`、写入 `COMPLETED` 工单提交；若重放或重复提交发现已打款，直接幂等返回不重复扣款。
 7. 所有 `ToolMessage` 配对回传给模型生成自然语言总结，并通过 `astream` 实时流式推送到前端轨迹卡片。
 
 ---
@@ -219,7 +229,7 @@ refund-pilot/
 │   ├── FEISHU_SETUP.md             # 飞书开放平台保姆级配置指南
 │   └── INTERVIEW_GUIDE.md          # 简历文案模板与高频面试问答参考
 ├── evals/
-│   ├── eval_cases.json             # 22 条端到端业务与资金安全评测用例
+│   ├── eval_cases.json             # 24 条端到端业务与资金安全评测用例（含间接注入攻击载荷）
 │   └── rag_eval_cases.json         # 32 条政策检索评测问题
 ├── scripts/
 │   ├── run_cli.py                  # CLI 兼容启动脚本
@@ -236,15 +246,16 @@ refund-pilot/
 │   │   ├── sqlite_repo.py          # SQLite WAL 事务库、会话绑定、原子防重与审计 UPSERT
 │   │   └── feishu_bitable.py       # 飞书多维表格异步展示投影（读写分离）
 │   ├── rag/                        # 条款切分 chunker 与 BM25/向量 RRF 检索器
-│   ├── mcp_server/server.py        # FastMCP 微服务（入口 refund-pilot-mcp，支持 stdio/http）
+│   ├── mcp_server/                 # FastMCP 微服务（server.py）与 HTTP Bearer 鉴权中间件（auth.py）
 │   ├── agent/
-│   │   ├── graph.py                # LangGraph 状态机、硬门禁、HITL 中断恢复与预算熔断
-│   │   ├── service.py              # AgentService：MCP 生命周期、会话锁、RBAC、流式输出
+│   │   ├── graph.py                # LangGraph 状态机、硬门禁、HITL 中断恢复、Resume 防伪与不可信包裹
+│   │   ├── tool_guard.py           # 不可信工具输出包裹与闭合标签逃逸中和（防间接 Prompt 注入）
+│   │   ├── service.py              # AgentService：MCP 生命周期与随机令牌、会话锁、RBAC、流式输出
 │   │   ├── llm.py                  # ChatOpenAI 模型工厂 + 确定性离线演示模型
-│   │   └── prompts.py              # 系统提示词（防注入、禁口算、订单归属约束）
+│   │   └── prompts.py              # 系统提示词（防直接/间接注入、禁口算、订单归属约束）
 │   ├── channels/                   # 飞书长连接收发、卡片回调（3s ACK 异步解耦）与启动器
 │   └── web/                        # FastAPI 流式接口（app.py）与零 CDN 单页工作台（static/index.html）
-├── tests/                          # 22 项 pytest 测试（含安全、审计与 Web API 专项）
+├── tests/                          # 29 项 pytest 测试（含工具边界直攻、审计与 Web API 专项）
 ├── Dockerfile / docker-compose.yml # 容器化构建与一键编排
 ├── pyproject.toml                  # 包元数据、依赖版本约束、console scripts、pytest 配置
 ├── CONTRIBUTING.md                 # 贡献指南
@@ -258,7 +269,7 @@ refund-pilot/
 
 诚实说明当前设计的边界，比盲目宣称“企业级高并发”更重要：
 - **数据库规模**：默认 SQLite（WAL）适合个人项目演示、单机或中小团队内部工具；上大规模生产建议将 `SQLiteRepository` 与 `AsyncSqliteSaver` 替换为 PostgreSQL（`BEGIN IMMEDIATE` 对应 `SELECT ... FOR UPDATE` / 唯一约束）+ Redis 分布式会话锁。
-- **MCP 鉴权**：常驻 MCP 服务默认只监听本机回环地址 `127.0.0.1` 随机空闲端口，外部网络不可达；若跨机器部署 MCP 服务，必须加网关鉴权与 TLS。
+- **MCP 网络边界**：常驻 MCP 服务只监听本机回环地址 `127.0.0.1` 随机空闲端口，且每次服务启动生成一次性随机 Bearer Token 强制鉴权（无 Token 一律 401）；若跨机器部署 MCP 服务，在此之上仍必须加 TLS 加密传输。
 - **任务可靠性**：进程重启后，已挂起在 `interrupt` 的审批可从 SQLite 无损恢复；但尚未走到检查点的内存中瞬时请求需要依赖接入层消息重推与幂等键去重（飞书渠道已内置 `message_id` LRU 去重）。
 
 ---

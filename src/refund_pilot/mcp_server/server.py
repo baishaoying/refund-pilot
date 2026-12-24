@@ -126,14 +126,19 @@ def create_after_sales_ticket(
     order = repo.get_order(order_id)
     if order is None:
         return _dump({"ok": False, "error_code": "ORDER_NOT_FOUND", "message": f"订单 {order_id} 不存在，无法创建工单。"})
-    requester = (customer_id or user_id or "").strip()
-    if requester and order.customer_id != requester:
+    requester = (customer_id or user_id or "").strip().upper()
+    if not requester:
+        return _dump({
+            "ok": False, "error_code": "IDENTITY_REQUIRED", "order_id": order.order_id,
+            "message": "缺少可信顾客身份标识（未绑定顾客身份），无法创建退款工单。",
+        })
+    if order.customer_id.upper() != requester:
         return _dump({
             "ok": False, "error_code": "ORDER_OWNERSHIP_MISMATCH", "order_id": order.order_id,
             "message": f"订单 {order.order_id} 不属于当前顾客账号，无法代为创建退款工单（防越权保护）。",
         })
     q = quote_refund(order, r_norm, s.auto_approve_limit)
-    ticket = repo.create_pending_ticket(order_id.strip().upper(), user_id or customer_id, r_norm.value, q, session_id or "default")
+    ticket = repo.create_pending_ticket(order_id.strip().upper(), requester, r_norm.value, q, session_id or "default")
     return _dump({
         "ok": True,
         "ticket_id": ticket.ticket_id,
@@ -160,7 +165,9 @@ def execute_refund(
     安全约束：
     - 不接收 amount 参数！金额由服务端根据订单与原因实时重算；
     - user_id / customer_id / approver_id / session_id 由图网关在服务端强制覆写，模型传入也会被忽略；
-    - 强制校验订单归属（非本人订单直接拒绝），数据库原子事务保证同一订单绝不会退款两次。
+    - 强制校验订单归属（非本人或空身份直接拒绝），超额退款必须携带白名单主管 ID；
+    - 工具层自身执行 RBAC 白名单校验（不依赖上游 LangGraph），绕过图直接调本工具也无法退大额；
+    - 数据库原子事务保证同一订单绝不会退款两次。
     """
     s = get_settings()
     repo = _get_repo()
@@ -168,13 +175,14 @@ def execute_refund(
     res = repo.execute_refund_atomic(
         order_id=order_id,
         reason=r_norm.value,
-        user_id=user_id or customer_id,
+        user_id=(user_id or customer_id or "").strip(),
         auto_limit=s.auto_approve_limit,
         estimated_return_shipping=estimated_return_shipping,
         session_id=session_id or "default",
-        approver_id=approver_id or "system_auto",
+        approver_id=(approver_id or "").strip() or "system_auto",
         ticket_id_hint=ticket_id_hint or None,
-        customer_id=customer_id,
+        customer_id=(customer_id or "").strip(),
+        supervisor_ids=s.supervisor_id_set,
     )
     return _dump(res)
 
@@ -190,7 +198,18 @@ def main() -> None:
 
     if args.transport == "http":
         # Streamable HTTP 长驻模式：进程常驻内存，避免 stdio 每次调用冷启动
-        mcp.run(transport="http", host=args.host, port=args.port, show_banner=False)
+        # 通道安全：挂载 Bearer Token 鉴权 ASGI 中间件，Token 从环境变量读取（避免 CLI 参数在进程列表中泄露）
+        from starlette.middleware import Middleware
+        from refund_pilot.mcp_server.auth import McpBearerAuthMiddleware
+
+        token = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+        middleware = [Middleware(McpBearerAuthMiddleware, token=token)] if token else None
+        if not token:
+            logger.warning(
+                "未检测到 MCP_AUTH_TOKEN 环境变量：HTTP 端口未启用 Bearer 鉴权，仅限本机临时手动调试；"
+                "通过 AgentService 启动时会自动生成随机 Token 并强制鉴权。"
+            )
+        mcp.run(transport="http", host=args.host, port=args.port, show_banner=False, middleware=middleware)
     else:
         mcp.run(transport="stdio", show_banner=False)
 
