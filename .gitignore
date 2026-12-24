@@ -1,0 +1,41 @@
+# 环境与密钥（切勿提交真实 .env！）
+.env
+.env.*
+!.env.example
+
+# Python 虚拟环境与构建产物
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# 测试、覆盖率与类型检查缓存
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# 本地运行产生的数据库、检查点、日志与缓存
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.jsonl
+data/*.log
+data/emb_cache_*.json
+data/eval_results/
+*.sqlite3
+
+# IDE 与操作系统文件
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

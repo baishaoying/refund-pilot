@@ -1,0 +1,33 @@
+# RefundPilot 一键容器镜像（内置 Web 演示工作台，支持挂载 .env 运行真实模型或飞书模式）
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    REFUND_PILOT_ROOT=/app \
+    POLICY_FILE_PATH=/app/config/after_sales_policy.md \
+    SQLITE_PATH=/app/data/refund_pilot.db \
+    CHECKPOINT_DB_PATH=/app/data/checkpoints.db \
+    TRACE_LOG_PATH=/app/data/traces.jsonl \
+    REFUND_PILOT_MOCK_LLM=0
+
+WORKDIR /app
+
+# 先拷贝依赖清单与打包必需的政策源文件（pyproject force-include 在构建 wheel 时读取它）
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY config ./config
+RUN pip install --no-cache-dir .
+
+# 拷贝评测脚本与离线评测集（容器内可直接运行 python scripts/run_eval.py --mock-llm）
+COPY scripts ./scripts
+COPY evals ./evals
+
+RUN mkdir -p /app/data
+EXPOSE 7860
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:7860/api/health', timeout=3)" || exit 1
+
+# 默认启动 Web 演示工作台；如需运行飞书机器人，覆盖 command 为 ["refund-pilot-feishu"]
+CMD ["refund-pilot-web", "--host", "0.0.0.0", "--port", "7860"]

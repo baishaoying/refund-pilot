@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "refund-pilot"
+version = "0.2.0"
+description = "RefundPilot - Production-oriented after-sales Agent with LangGraph HITL, FastMCP tools, RBAC idempotency and Feishu interactive cards"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "RefundPilot Contributors" }]
+keywords = ["agent", "langgraph", "mcp", "fastmcp", "hitl", "human-in-the-loop", "feishu", "rag", "rbac"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    # 锁定经过实测的主版本区间：mcp 2.x 移除了 mcp.shared.context.RequestContext，
+    # 与 langchain-mcp-adapters 0.3.x 不兼容；CI 同样在该约束下全新安装验证。
+    "mcp>=1.12.0,<2.0.0",
+    "langchain>=1.0.0,<2.0.0",
+    "langchain-core>=1.0.0,<2.0.0",
+    "langchain-openai>=1.0.0,<2.0.0",
+    "langchain-mcp-adapters>=0.3.0,<0.4.0",
+    "langgraph>=1.0.0,<2.0.0",
+    "langgraph-checkpoint-sqlite>=2.0.0,<4.0.0",
+    "fastmcp>=3.0.0,<4.0.0",
+    "lark-oapi>=1.4.0,<2.0.0",
+    "fastapi>=0.110.0",
+    "uvicorn>=0.29.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    "python-dotenv>=1.0.0",
+    "rank-bm25>=0.2.2",
+    "jieba>=0.42.1",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+refund-pilot = "refund_pilot.cli:main"
+refund-pilot-web = "refund_pilot.web.app:main"
+refund-pilot-mcp = "refund_pilot.mcp_server.server:main"
+refund-pilot-feishu = "refund_pilot.channels.runner:main"
+
+[project.urls]
+Repository = "https://github.com/baishaoying/refund-pilot"
+Issues = "https://github.com/baishaoying/refund-pilot/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/refund_pilot"]
+
+# 打包时将唯一的政策源文件 config/after_sales_policy.md 同步打进 wheel，
+# 保证 pip install . 后在任意工作目录运行都有内置政策可用（无第二份手工副本）。
+[tool.hatch.build.targets.wheel.force-include]
+"config/after_sales_policy.md" = "refund_pilot/policy_data/after_sales_policy.md"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore:There is no current event loop:DeprecationWarning:lark_oapi.*",
+    "ignore:datetime.datetime.utcfromtimestamp.*:DeprecationWarning:lark_oapi.*",
+    "ignore::SyntaxWarning:jieba.*",
+]

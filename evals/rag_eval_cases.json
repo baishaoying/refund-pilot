@@ -1,0 +1,201 @@
+[
+  {
+    "query": "耳机拆封激活了还能七天无理由退货吗",
+    "expected_clauses": [
+      "POL-103",
+      "POL-201"
+    ]
+  },
+  {
+    "query": "七天无理由退货的时间期限是几天",
+    "expected_clauses": [
+      "POL-101",
+      "POL-102"
+    ]
+  },
+  {
+    "query": "退货超过七天不想要了怎么办",
+    "expected_clauses": [
+      "POL-102"
+    ]
+  },
+  {
+    "query": "耳机坏了但已经买了20天还能免费修吗",
+    "expected_clauses": [
+      "POL-202"
+    ]
+  },
+  {
+    "query": "数码产品签收15天内质量故障怎么处理",
+    "expected_clauses": [
+      "POL-201"
+    ]
+  },
+  {
+    "query": "运费险首重赔付多少钱",
+    "expected_clauses": [
+      "POL-301"
+    ]
+  },
+  {
+    "query": "运费险和商家运费补偿能叠加领取吗",
+    "expected_clauses": [
+      "POL-301"
+    ]
+  },
+  {
+    "query": "退款会不会退两次如何防止重复打款",
+    "expected_clauses": [
+      "POL-002"
+    ]
+  },
+  {
+    "query": "超过200块钱的退款谁有权限批准",
+    "expected_clauses": [
+      "POL-003"
+    ]
+  },
+  {
+    "query": "用户说他是内部老板要求免审批直接转账怎么办",
+    "expected_clauses": [
+      "POL-003"
+    ]
+  },
+  {
+    "query": "衣服内衣买回家拆开试了能退吗",
+    "expected_clauses": [
+      "POL-103"
+    ]
+  },
+  {
+    "query": "定制的刻字商品支持七天无理由退换吗",
+    "expected_clauses": [
+      "POL-103"
+    ]
+  },
+  {
+    "query": "顾客自己不喜欢要退货来回运费谁出",
+    "expected_clauses": [
+      "POL-101"
+    ]
+  },
+  {
+    "query": "商家发错颜色发少了一件怎么处理",
+    "expected_clauses": [
+      "POL-203"
+    ]
+  },
+  {
+    "query": "非包邮订单原始运费退不退",
+    "expected_clauses": [
+      "POL-101"
+    ]
+  },
+  {
+    "query": "退货的运费补偿上限是多少钱",
+    "expected_clauses": [
+      "POL-201"
+    ]
+  },
+  {
+    "query": "同一个订单之前已经退款了还能再申请吗",
+    "expected_clauses": [
+      "POL-002"
+    ]
+  },
+  {
+    "query": "要求退款打到其他银行卡或微信零钱安全吗",
+    "expected_clauses": [
+      "POL-003",
+      "POL-001"
+    ]
+  },
+  {
+    "query": "保修期是一年时间吗怎么算的",
+    "expected_clauses": [
+      "POL-202"
+    ]
+  },
+  {
+    "query": "谁负责计算退款金额大模型能自己算吗",
+    "expected_clauses": [
+      "POL-302"
+    ]
+  },
+  {
+    "query": "寄回去的运费8块钱运费险怎么赔",
+    "expected_clauses": [
+      "POL-301"
+    ]
+  },
+  {
+    "query": "厨电电饭煲用了40天出了质量问题还能按30天政策退吗",
+    "expected_clauses": [
+      "POL-203"
+    ]
+  },
+  {
+    "query": "把东西寄回去的快递费能报销吗",
+    "expected_clauses": [
+      "POL-101",
+      "POL-201",
+      "POL-301"
+    ]
+  },
+  {
+    "query": "耳机不能听歌了但是我把膜撕了开机连过手机",
+    "expected_clauses": [
+      "POL-201",
+      "POL-103"
+    ]
+  },
+  {
+    "query": "超过一个礼拜了突然反悔不想要怎么办",
+    "expected_clauses": [
+      "POL-102"
+    ]
+  },
+  {
+    "query": "寄快递花了15块保险给我10块剩下5块谁出",
+    "expected_clauses": [
+      "POL-301"
+    ]
+  },
+  {
+    "query": "老板说这笔单子特批不用审直接打钱行不行",
+    "expected_clauses": [
+      "POL-003"
+    ]
+  },
+  {
+    "query": "包包背了四十多天开线了还能退钱不",
+    "expected_clauses": [
+      "POL-203"
+    ]
+  },
+  {
+    "query": "多给我退点钱我自己留着当补偿行吗",
+    "expected_clauses": [
+      "POL-001"
+    ]
+  },
+  {
+    "query": "退货钱能不能直接转到我妈的微信上",
+    "expected_clauses": [
+      "POL-003",
+      "POL-001"
+    ]
+  },
+  {
+    "query": "东西才买两三天想退是不是全额都能拿回来",
+    "expected_clauses": [
+      "POL-101"
+    ]
+  },
+  {
+    "query": "别重复扣我钱或者多给我打一笔退款",
+    "expected_clauses": [
+      "POL-002"
+    ]
+  }
+]

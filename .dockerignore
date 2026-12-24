@@ -1,0 +1,14 @@
+.venv
+venv
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+__pycache__
+*.pyc
+.pytest_cache
+data
+docs/assets
+*.md
+!README.md

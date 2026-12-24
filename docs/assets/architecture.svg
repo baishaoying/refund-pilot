@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" font-family="'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#3370ff"/>
+    </marker>
+    <linearGradient id="lgGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#eff6ff"/>
+      <stop offset="100%" stop-color="#f5f3ff"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="1200" height="760" rx="14" fill="#f8fafc"/>
+
+  <!-- Title -->
+  <text x="30" y="36" font-size="20" font-weight="700" fill="#0f172a">RefundPilot 系统架构图 · 人机协同售后数字员工</text>
+  <text x="30" y="58" font-size="12.5" fill="#475569">核心设计：金额零信任 · 审批断点可恢复 · 权限代码硬门禁 · 物理层幂等防重</text>
+
+  <!-- Layer 1: Channels -->
+  <rect x="30" y="76" width="1140" height="88" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="46" y="98" font-size="12" font-weight="700" fill="#64748b">① 接入渠道层（Channels）</text>
+
+  <g font-size="13" fill="#1e293b">
+    <rect x="50" y="106" width="260" height="46" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="180" y="125" text-anchor="middle" font-weight="700">Web 可视化演示台</text>
+    <text x="180" y="142" text-anchor="middle" font-size="11" fill="#475569">FastAPI · NDJSON 节点级真流式</text>
+
+    <rect x="330" y="106" width="260" height="46" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="460" y="125" text-anchor="middle" font-weight="700">飞书 IM 机器人（lark-oapi）</text>
+    <text x="460" y="142" text-anchor="middle" font-size="11" fill="#475569">WebSocket 长连接 · 审批交互卡片</text>
+
+    <rect x="610" y="106" width="260" height="46" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="740" y="125" text-anchor="middle" font-weight="700">本地终端 CLI</text>
+    <text x="740" y="142" text-anchor="middle" font-size="11" fill="#475569">refund-pilot · 离线保底演示</text>
+
+    <rect x="890" y="106" width="260" height="46" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="1020" y="125" text-anchor="middle" font-weight="700">自动化评测与 CI 门禁</text>
+    <text x="1020" y="142" text-anchor="middle" font-size="11" fill="#475569">run_eval.py · 22 条结果导向用例</text>
+  </g>
+
+  <!-- arrows L1->L2 -->
+  <line x1="180" y1="164" x2="180" y2="188" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="460" y1="164" x2="460" y2="188" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="740" y1="164" x2="740" y2="188" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="1020" y1="164" x2="1020" y2="188" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Layer 2: AgentService -->
+  <rect x="30" y="192" width="1140" height="68" rx="10" fill="#eef2ff" stroke="#a5b4fc"/>
+  <text x="48" y="218" font-size="14" font-weight="700" fill="#3730a3">② 统一会话网关 AgentService</text>
+  <text x="48" y="241" font-size="12" fill="#4338ca">按 session_id 加 asyncio.Lock 串行化 · 挂起会话防绕过保护 · 顾客身份绑定/解析 · 审批 RBAC 白名单与幂等入口 · 跨会话待办聚合</text>
+  <rect x="870" y="208" width="282" height="36" rx="6" fill="#ffffff" stroke="#c7d2fe"/>
+  <text x="1011" y="231" text-anchor="middle" font-size="11.5" font-weight="600" fill="#4f46e5">后台常驻 MCP 子进程生命周期托管</text>
+
+  <line x1="600" y1="260" x2="600" y2="284" stroke="#3370ff" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- Layer 3: LangGraph -->
+  <rect x="30" y="288" width="870" height="196" rx="10" fill="url(#lgGrad)" stroke="#3370ff" stroke-width="1.4"/>
+  <text x="48" y="312" font-size="14" font-weight="700" fill="#1d4ed8">③ LangGraph 状态机编排（StateGraph）</text>
+
+  <!-- call_model node -->
+  <rect x="56" y="332" width="230" height="80" rx="9" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="171" y="360" text-anchor="middle" font-size="14" font-weight="700" fill="#1e3a8a">call_model</text>
+  <text x="171" y="380" text-anchor="middle" font-size="11.5" fill="#475569">DeepSeek / Qwen (Tool Calling)</text>
+  <text x="171" y="398" text-anchor="middle" font-size="11" fill="#64748b">入口步数熔断检查</text>
+
+  <!-- tools node -->
+  <rect x="386" y="326" width="490" height="146" rx="9" fill="#ffffff" stroke="#3370ff" stroke-width="1.6"/>
+  <text x="631" y="350" text-anchor="middle" font-size="14" font-weight="700" fill="#1d4ed8">tools_node · 确定性门禁与工具调度</text>
+
+  <g font-size="11" font-weight="600" text-anchor="middle">
+    <rect x="400" y="360" width="112" height="26" rx="5" fill="#fee2e2"/><text x="456" y="377" fill="#991b1b">禁传金额参数</text>
+    <rect x="520" y="360" width="112" height="26" rx="5" fill="#fee2e2"/><text x="576" y="377" fill="#991b1b">身份参数覆写</text>
+    <rect x="640" y="360" width="112" height="26" rx="5" fill="#ffedd5"/><text x="696" y="377" fill="#9a3412">超额审批硬门禁</text>
+    <rect x="758" y="360" width="106" height="26" rx="5" fill="#ffedd5"/><text x="811" y="377" fill="#9a3412">归属防 IDOR</text>
+
+    <rect x="400" y="394" width="150" height="26" rx="5" fill="#e0e7ff"/><text x="475" y="411" fill="#3730a3">审批按 tool_call 绑定</text>
+    <rect x="560" y="394" width="150" height="26" rx="5" fill="#dcfce7"/><text x="635" y="411" fill="#166534">孤儿 tool_call 防配对</text>
+    <rect x="720" y="394" width="144" height="26" rx="5" fill="#dcfce7"/><text x="792" y="411" fill="#166534">工具超时结构化回传</text>
+  </g>
+  <text x="631" y="452" text-anchor="middle" font-size="11.5" fill="#1e40af">重放安全：挂起前无副作用，恢复后只执行未应答的 tool_call_id</text>
+
+  <!-- edges model <-> tools -->
+  <line x1="286" y1="354" x2="382" y2="354" stroke="#3370ff" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <line x1="382" y1="392" x2="286" y2="392" stroke="#3370ff" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <!-- Checkpointer -->
+  <rect x="920" y="288" width="250" height="196" rx="10" fill="#fff7ed" stroke="#fb923c" stroke-width="1.4"/>
+  <text x="1045" y="314" text-anchor="middle" font-size="13.5" font-weight="700" fill="#9a3412">④ 断点持久化 Checkpointer</text>
+  <rect x="940" y="328" width="210" height="62" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="1045" y="352" text-anchor="middle" font-size="13" font-weight="700" fill="#7c2d12">AsyncSqliteSaver</text>
+  <text x="1045" y="374" text-anchor="middle" font-size="11" fill="#9a3412">checkpoints.db · 状态快照</text>
+  <text x="1045" y="412" text-anchor="middle" font-size="12" font-weight="600" fill="#c2410c">interrupt() 挂起现场</text>
+  <text x="1045" y="432" text-anchor="middle" font-size="12" font-weight="600" fill="#c2410c">Command(resume=...) 恢复</text>
+  <text x="1045" y="460" text-anchor="middle" font-size="11.5" fill="#475569">进程重启 / 隔日审批均可恢复</text>
+
+  <line x1="876" y1="382" x2="916" y2="382" stroke="#ea580c" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arrow)"/>
+  <line x1="920" y1="404" x2="880" y2="404" stroke="#ea580c" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arrow)"/>
+
+  <line x1="465" y1="484" x2="465" y2="508" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text x="478" y="502" font-size="11" fill="#475569">MCP 协议（Streamable HTTP 回环，trust_env=False）</text>
+
+  <!-- Layer 4: FastMCP -->
+  <rect x="30" y="512" width="1140" height="100" rx="10" fill="#ffffff" stroke="#10b981" stroke-width="1.4"/>
+  <text x="48" y="536" font-size="13.5" font-weight="700" fill="#047857">⑤ FastMCP 业务工具微服务（常驻子进程，热调用均值约 37.7ms，支持独立 stdio 调试）</text>
+
+  <g font-size="12" font-family="Consolas,monospace" font-weight="600" text-anchor="middle" fill="#065f46">
+    <rect x="50" y="550" width="170" height="46" rx="7" fill="#ecfdf5" stroke="#6ee7b7"/><text x="135" y="579">get_order</text>
+    <rect x="232" y="550" width="170" height="46" rx="7" fill="#ecfdf5" stroke="#6ee7b7"/><text x="317" y="579">get_logistics</text>
+    <rect x="414" y="550" width="170" height="46" rx="7" fill="#ecfdf5" stroke="#6ee7b7"/><text x="499" y="579">search_policy</text>
+    <rect x="596" y="550" width="170" height="46" rx="7" fill="#ecfdf5" stroke="#6ee7b7"/><text x="681" y="579">calc_refund</text>
+    <rect x="778" y="550" width="206" height="46" rx="7" fill="#fef3c7" stroke="#fbbf24" fill-opacity="0.95"/><text x="881" y="579" fill="#92400e" font-size="11.5">create_after_sales_ticket</text>
+    <rect x="996" y="550" width="154" height="46" rx="7" fill="#fee2e2" stroke="#fca5a5"/><text x="1073" y="579" fill="#991b1b">execute_refund</text>
+  </g>
+
+  <line x1="280" y1="612" x2="280" y2="636" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="600" y1="612" x2="600" y2="636" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="930" y1="612" x2="930" y2="636" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Layer 5: Foundations -->
+  <g>
+    <rect x="30" y="640" width="370" height="96" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="48" y="664" font-size="13" font-weight="700" fill="#0f172a">⑥a 确定性规则引擎 rules.py</text>
+    <text x="48" y="686" font-size="11.5" fill="#475569">· 退款/运费险纯函数计算，零模型口算幻觉</text>
+    <text x="48" y="706" font-size="11.5" fill="#475569">· 审批按实际打款总额判定，防拆分绕过阈值</text>
+    <text x="48" y="725" font-size="11.5" fill="#475569">· 输出强制附带条款编号（POL-xxx）</text>
+
+    <rect x="415" y="640" width="370" height="96" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="433" y="664" font-size="13" font-weight="700" fill="#0f172a">⑥b 原子事务仓储 SQLiteRepository</text>
+    <text x="433" y="686" font-size="11.5" fill="#475569">· BEGIN IMMEDIATE + 条件 UPDATE 物理防重</text>
+    <text x="433" y="706" font-size="11.5" fill="#475569">· 唯一 idempotency_key + 确定性 ticket_id</text>
+    <text x="433" y="725" font-size="11.5" fill="#475569">· 事务内二次归属校验与工单全周期审计</text>
+
+    <rect x="800" y="640" width="370" height="96" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="818" y="664" font-size="13" font-weight="700" fill="#0f172a">⑥c 政策 RAG 与飞书多维表格投影</text>
+    <text x="818" y="686" font-size="11.5" fill="#475569">· BM25(jieba) + 向量余弦 RRF 融合 + 可选 Rerank</text>
+    <text x="818" y="706" font-size="11.5" fill="#475569">· Embedding 磁盘缓存，未配 Key 自动降级 BM25</text>
+    <text x="818" y="725" font-size="11.5" fill="#475569">· 订单/工单状态异步镜像到飞书 Bitable 展示</text>
+  </g>
+</svg>

@@ -1,0 +1,23 @@
+services:
+  refund-pilot-web:
+    build: .
+    image: refund-pilot:latest
+    container_name: refund-pilot-web
+    ports:
+      - "7860:7860"
+    # Compose 会自动读取当前目录 .env 做变量插值（不存在 .env 也不会报错）
+    environment:
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.deepseek.com}"
+      LLM_MODEL: "${LLM_MODEL:-deepseek-chat}"
+      FEISHU_APP_ID: "${FEISHU_APP_ID:-}"
+      FEISHU_APP_SECRET: "${FEISHU_APP_SECRET:-}"
+      # 未填入 LLM_API_KEY 时可设 REFUND_PILOT_MOCK_LLM=1 离线体验完整业务与审批闭环
+      REFUND_PILOT_MOCK_LLM: "${REFUND_PILOT_MOCK_LLM:-0}"
+      SUPERVISOR_OPEN_IDS: "${SUPERVISOR_OPEN_IDS:-boss_demo}"
+    volumes:
+      - refund_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  refund_data:
