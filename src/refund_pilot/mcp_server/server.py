@@ -31,6 +31,9 @@ from refund_pilot.rules import normalize_reason, quote_refund
 
 logger = logging.getLogger("refund_mcp_server")
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s [MCP] %(levelname)s %(message)s")
+# 资源治理：屏蔽内部回环 HTTP 请求与 uvicorn 访问日志的 INFO 刷屏（一次工具调用原本会产生近 10 行访问日志）
+for _noisy_logger in ("httpx", "httpcore", "uvicorn.access"):
+    logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
 
 mcp = FastMCP(name="refund-pilot-tools")
 
@@ -123,7 +126,10 @@ def create_after_sales_ticket(
     order_id: str, reason: str,
     user_id: str = "", session_id: str = "", customer_id: str = "",
 ) -> str:
-    """为符合条件的订单创建售后工单（若超出自动审批额度则创建为待审批工单）。内置幂等键，重复调用不会重复建单。
+    """登记政策未覆盖、需线下人工核实的特殊售后异常工单。内置幂等键，重复调用不会重复建单。
+
+    重要边界：凡办理退货退款（无论金额大小、是否超出自动审批额度）都严禁使用本工具，必须直接调用 execute_refund。
+    本工具只写工单登记表、不触发系统主管审批挂起流程，超额退款误用本工具会产生主管无法审批的孤儿记录。
     user_id / session_id / customer_id 由系统网关自动注入，无需调用方填写。
     """
     s = get_settings()
@@ -217,6 +223,10 @@ def main() -> None:
 
     if args.transport == "http":
         # Streamable HTTP 长驻模式：进程常驻内存，避免 stdio 每次调用冷启动
+        # 资源治理：在 uvicorn/FastMCP 初始化日志配置之后再设置子 logger 级别，并关闭 uvicorn access_log
+        # （uvicorn 的 dictConfig 会把 uvicorn.access 级别重置回 INFO，单靠模块顶部 setLevel 会被覆盖）
+        for _noisy_logger in ("httpx", "httpcore", "uvicorn.access", "mcp.server.lowlevel"):
+            logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
         # 通道安全：挂载 Bearer Token 鉴权 ASGI 中间件，Token 从环境变量读取（避免 CLI 参数在进程列表中泄露）
         from starlette.middleware import Middleware
 
@@ -229,7 +239,10 @@ def main() -> None:
                 "未检测到 MCP_AUTH_TOKEN 环境变量：HTTP 端口未启用 Bearer 鉴权，仅限本机临时手动调试；"
                 "通过 AgentService 启动时会自动生成随机 Token 并强制鉴权。"
             )
-        mcp.run(transport="http", host=args.host, port=args.port, show_banner=False, middleware=middleware)
+        mcp.run(
+            transport="http", host=args.host, port=args.port, show_banner=False,
+            middleware=middleware, uvicorn_config={"access_log": False},
+        )
     else:
         mcp.run(transport="stdio", show_banner=False)
 

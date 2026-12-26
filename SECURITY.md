@@ -33,7 +33,7 @@
 
 ```bash
 pytest -v tests/test_tool_boundary_security.py   # 6 项绕过图直攻 MCP/仓储/Resume/间接注入专项测试
-pytest --cov=refund_pilot --cov-fail-under=68 -q  # 全量 51 项测试与覆盖率门禁
+pytest --cov=refund_pilot --cov-fail-under=68 -q  # 全量 58 项测试与覆盖率门禁
 ```
 
 Web 工作台右栏也提供「🛡️ 极限压测：绕过 LangGraph 直连 MCP 打款」按钮（`POST /api/mcp_probe`），点击即可对运行中的真实 MCP 子进程发起 4 种攻击探测并实时查看拦截结果。

@@ -352,6 +352,29 @@ def build_agent_graph(
                     handled_ids.add(tc_id)
                     continue
 
+            # 职责收敛门禁：符合退款政策的订单必须走 execute_refund 触发图 interrupt，
+            # 禁止改调建单工具直接写一条主管工作台（只扫图 interrupt）看不到、也批不了的孤儿待审批工单
+            if name == "create_after_sales_ticket":
+                q, _ = _precheck_quote(clean_args)
+                if q.eligible:
+                    result_payload = {
+                        "ok": False, "executed": False, "error_code": "USE_EXECUTE_REFUND",
+                        "quote_amount": q.total_refund, "requires_human_approval": q.requires_human_approval,
+                        "next_step": "execute_refund",
+                        "message": (
+                            "退款办理无需预先建单：请立即调用 execute_refund 工具。"
+                            "若金额超出自动额度，系统会自动挂起并推送主管审批卡片，审批通过后自动打款；"
+                            "请勿仅创建工单记录就向用户宣称已提交主管审批。"
+                        ),
+                    }
+                    trace_events.append({
+                        "type": "ticket_tool_redirected", "timestamp": _now(),
+                        "order_id": clean_args.get("order_id"), "amount": q.total_refund,
+                    })
+                    out_msgs.append(_make_tool_message(result_payload, tool_call_id=tc_id, name=name))
+                    handled_ids.add(tc_id)
+                    continue
+
             tool_fn = tool_map.get(name)
             if tool_fn is None:
                 result_payload = {"ok": False, "error_code": "UNKNOWN_TOOL", "message": f"工具 {name} 不存在，请勿编造工具名称。"}

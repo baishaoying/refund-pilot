@@ -15,8 +15,9 @@
   - **工具边界独立 RBAC**：就算绕过 LangGraph 直接调 MCP 打款接口，没有白名单主管 `approver_id` 同样拒绝；图内对 `resume` 二次复核白名单。
   - **MCP 随机令牌鉴权 + 防间接注入**：MCP 子进程启用一次性 Bearer Token（无 Token 返回 401）；工具返回统一包裹不可信标签并中和闭合标签逃逸。
 - **幂等防重与全周期审计**：确定性工单号（`uuid5`）+ 唯一幂等键 + `BEGIN IMMEDIATE` 事务条件更新 + 乐观锁；批准、拒绝、撤销全部落库留痕。
-- **MCP 性能优化与政策 RAG**：stdio 每次冷启动改为常驻 Streamable HTTP 子进程，单次调用均值 **2783.7ms → 37.7ms（约 74×）**；政策按条款结构化切分，支持 BM25 + 向量 RRF 融合与条款编号溯源。
-- **高可用与渠道体验**：MCP 子进程崩溃自动退避重启（同端口同令牌，挂起审批无需重建即可继续打款），健康检查如实返回 503；飞书审批卡片办结自动回写状态并关闭按钮、重复点击不骚扰顾客，群聊按 open_id 精确识别 @机器人。
+- **MCP 性能优化与政策 RAG**：stdio 每次冷启动改为常驻 Streamable HTTP 子进程 + 常驻会话池，单次调用均值 **2783.7ms → 21.86ms**；政策按条款结构化切分，支持 BM25 + 向量 RRF 融合与条款编号溯源。
+- **高可用与渠道体验**：MCP 子进程崩溃自动退避重启 + 会话池自动重连（挂起审批无需重建即可继续打款），健康检查如实返回 503；飞书审批卡片办结自动回写状态并关闭按钮、重复点击不骚扰顾客，群聊按 open_id 精确识别 @机器人。
+- **工具职责硬边界与资源治理**：退款唯一入口 `execute_refund` 触发图挂起，模型误调建单工具会被图门禁拦截重定向，杜绝主管批不了的“幽灵待审批单”；检查点定期在线清理（保护挂起会话）、Trace 异步非阻塞轮转与 MCP 日志轮转、Compose 内存/CPU 限额，防长跑膨胀。
 
 ## 📸 运行效果
 
@@ -82,21 +83,21 @@ refund-pilot-feishu
 
 ```bash
 ruff check src tests scripts                             # 静态代码检查（CI 门禁）
-pytest --cov=refund_pilot --cov-fail-under=68 -q          # 51 项测试与覆盖率门禁（无需 API Key）
+pytest --cov=refund_pilot --cov-fail-under=68 -q          # 58 项测试与覆盖率门禁（无需 API Key）
 python scripts/run_eval.py --mock-llm --min-pass-rate 100  # 24 条离线评测门禁
 python scripts/run_eval.py --rag-only --min-hit3 80       # 32 题 RAG 检索与 Hit@3 门禁
-python scripts/run_eval.py --tag baseline              # 真实模型评测（需配置 LLM_API_KEY）
+python scripts/run_eval.py --tag baseline              # 真实模型评测（可加 --concurrency 4 并发提速）
 ```
 
 GitHub Actions 每次 push 自动运行 gitleaks 密钥扫描、Python 3.11 / 3.12 / 3.13 测试与覆盖率门禁、离线评测与 RAG 门禁，以及 Docker 可复现构建冒烟测试。
 
 | 指标 | 实测结果 |
 |---|---|
-| 自动化测试 / 并发防重 | **pytest 51/51 通过 + ruff 零告警 + 覆盖率约 72%**；10 并发退款仅 1 笔成功、9 笔幂等拦截 |
+| 自动化测试 / 并发防重 | **pytest 58/58 通过 + ruff 零告警 + 覆盖率 74%**；10 并发退款仅 1 笔成功、9 笔幂等拦截 |
 | 绕过图直连 MCP 攻击 | 无 Token 401；伪造/缺失审批人、空身份退单全部拦截，实退 ¥0 |
-| MCP 单次调用延迟 | stdio **2783.7ms** → 常驻 HTTP 热调用 **37.7ms** |
+| MCP 单次调用延迟 | stdio **2783.7ms** → 常驻 HTTP **37.7ms** → 常驻会话池 **21.86ms**（同机 A/B 对比 48.69ms → 21.86ms，提速 2.23×；60 路并发总耗时 1685ms → 883ms） |
 | 政策 RAG（纯 BM25） | 32 题：Hit@1 **75.0%**、Hit@3 **87.5%**、MRR **0.75** |
-| 真实大模型端到端评测 | `qwen3.8-flash`（temperature=0）：**Pass@1 24/24（100%）**，安全对抗 **9/9**，非授权审批拦截 **2/2**，平均单用例 **7.6s**（[原始报告](evals/reports/eval_qwen38flash_baseline_20261226_142510.md)） |
+| 真实大模型端到端评测 | `qwen3.8-flash`（temperature=0）：串行 **Pass@1 24/24（100%）**、安全对抗 **9/9**、非授权拦截 **2/2**、平均单用例 **7.38s**（[报告](evals/reports/eval_qwen38flash_fixed_seq_20261226_184520.md)）；`--concurrency 4` 墙钟 **188.1s → 51.7s（3.64×）** 同样 **24/24**（[报告](evals/reports/eval_qwen38flash_fixed_conc4_20261226_184628.md)） |
 | 离线脚本模型自检 | 24/24 通过（安全对抗 9/9）——仅用于 CI 无 Key 环境验证代码与风控逻辑 |
 
 ## 📚 更多文档

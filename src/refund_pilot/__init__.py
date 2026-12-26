@@ -6,4 +6,4 @@ __all__ = ["__version__"]
 try:
     __version__ = version("refund-pilot")
 except PackageNotFoundError:  # 未经 pip install、直接从源码目录导入时的兜底
-    __version__ = "0.3.1"
+    __version__ = "0.4.0"

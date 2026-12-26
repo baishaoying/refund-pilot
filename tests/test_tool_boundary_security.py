@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 
 import httpx
 import pytest
@@ -278,3 +279,77 @@ def test_concurrent_write_tolerates_wal_recovery_race(biz_env):
                 "UPDATE orders SET status='COMPLETED', refund_amount=0, version=1 WHERE order_id='ORD100001'"
             )
             conn.execute("DELETE FROM tickets")
+
+
+# ---------------- 7. 建单工具误路由门禁：杜绝“主管批不了的幽灵待审批工单” ----------------
+
+class _MisrouteTicketModel(BaseChatModel):
+    """模拟模型把超额退款误发给 create_after_sales_ticket，收到门禁重定向后再改调 execute_refund。"""
+
+    seen_payloads: list[dict] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self) -> str:
+        return "misroute-ticket-test"
+
+    def bind_tools(self, tools, **kwargs):  # noqa: ANN001, ANN201
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:  # noqa: ANN001, ANN201
+        tool_msgs = [m for m in messages if isinstance(m, ToolMessage)]
+        for tm in tool_msgs:
+            with suppress(Exception):
+                self.seen_payloads.append(json.loads(unwrap_tool_output(str(tm.content))))
+        if not tool_msgs:
+            ai = AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "create_after_sales_ticket",
+                    "args": {"order_id": "ORD100002", "reason": "quality"},
+                    "id": "tc_misroute_ticket",
+                }],
+            )
+        elif not any(getattr(m, "name", "") == "execute_refund" for m in tool_msgs):
+            ai = AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "execute_refund",
+                    "args": {"order_id": "ORD100002", "reason": "quality"},
+                    "id": "tc_after_redirect_refund",
+                }],
+            )
+        else:
+            ai = AIMessage(content="退款流程已处理完毕。")
+        return ChatResult(generations=[ChatGeneration(message=ai)])
+
+
+@pytest.mark.asyncio
+async def test_misrouted_ticket_tool_redirects_into_hitl_interrupt(biz_env):
+    s, repo = biz_env
+    s.supervisor_open_ids = "boss_001"
+    model = _MisrouteTicketModel()
+    async with AgentService(
+        settings=s, use_mock_llm=True, trace_enabled=False, model_override=model, mcp_port=18871,
+    ) as svc:
+        r1 = await svc.handle_user_message(
+            "U001", "ORD100002 耳机故障申请退款", session_id="misroute_s", customer_id="U001"
+        )
+        # 建单请求被拦截重定向后，模型改调 execute_refund，超额单必须正常触发图 interrupt 挂起
+        assert r1.status == "waiting_approval" and r1.approvals
+        assert any(p.get("error_code") == "USE_EXECUTE_REFUND" for p in model.seen_payloads)
+
+        # 不存在脱离图 interrupt 的孤儿待审批工单：库内唯一工单就是本次 interrupt 对应的镜像工单
+        intr_ticket_id = r1.approvals[0]["ticket_id"]
+        tks_before = repo.list_tickets("ORD100002")
+        assert [t.ticket_id for t in tks_before] == [intr_ticket_id]
+        assert tks_before[0].status == "PENDING_APPROVAL"
+
+        # 主管工作台跨会话聚合可见、可批
+        pend_all = await svc.list_all_pending_approvals()
+        assert any(a["thread_id"] == "misroute_s" and a["ticket_id"] == intr_ticket_id for a in pend_all)
+        assert repo.get_order("ORD100002").refund_amount == 0.0
+
+        await svc.submit_approval("misroute_s", True, "boss_001", "同意退款")
+        assert repo.get_order("ORD100002").refund_amount == 901.0
+        tks_after = repo.list_tickets("ORD100002")
+        assert len(tks_after) == 1 and tks_after[0].status in ("COMPLETED", "AUTO_COMPLETED")

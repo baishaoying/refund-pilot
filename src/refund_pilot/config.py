@@ -67,6 +67,19 @@ class Settings(BaseSettings):
     tool_timeout_seconds: float = 15.0       # 单次工具调用超时
     session_idle_hours: int = 24             # 会话空闲过期时间
 
+    # 资源治理：MCP 常驻会话池与 Checkpoint / 日志磁盘上限
+    mcp_session_pool_size: int = 4           # HTTP 模式下常驻 MCP 会话池大小（1~16），消除每次调用重复握手
+    checkpoint_cleanup_enabled: bool = True  # 后台定期清理超期旧 checkpoint（绝不删最新快照与挂起会话）
+    checkpoint_retention_days: float = 7.0   # 旧 checkpoint 保留天数（最新 keep_last 条始终保留）
+    checkpoint_keep_last: int = 8            # 每个会话至少保留的最新快照数（保底保护 HITL 挂起恢复链）
+    checkpoint_gc_interval_seconds: float = 3600.0  # 后台清理周期（秒）
+    trace_log_max_bytes: int = 10 * 1024 * 1024     # 单个 trace JSONL 日志文件上限（默认 10MB）
+    trace_log_backup_count: int = 3                 # trace 轮转备份份数
+    mcp_log_max_bytes: int = 10 * 1024 * 1024       # MCP 子进程日志单文件上限（默认 10MB）
+    mcp_log_backup_count: int = 2                   # MCP 子进程日志轮转备份份数
+    docker_mem_limit: str = "1g"                    # Docker Compose 容器内存限额（仅容器编排读取）
+    docker_cpus: str = "2.0"                        # Docker Compose 容器 CPU 核数限额
+
     # 存储与运行模式：sqlite（本地默认，开箱即跑） / bitable（飞书多维表格）
     storage_backend: str = "sqlite"
     sqlite_path: str = str(ROOT_DIR / "data" / "refund_pilot.db")

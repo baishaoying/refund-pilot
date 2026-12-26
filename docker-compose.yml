@@ -41,9 +41,19 @@ services:
       WEB_DEMO_TOKEN: "${WEB_DEMO_TOKEN:-}"
       WEB_RATE_LIMIT_PER_MINUTE: "${WEB_RATE_LIMIT_PER_MINUTE:-20}"
       WEB_ALLOW_BUILTIN_BOSS: "${WEB_ALLOW_BUILTIN_BOSS:-}"
+      # 资源治理：MCP 常驻会话池、检查点快照保留窗口与日志大小上限
+      MCP_SESSION_POOL_SIZE: "${MCP_SESSION_POOL_SIZE:-4}"
+      CHECKPOINT_CLEANUP_ENABLED: "${CHECKPOINT_CLEANUP_ENABLED:-true}"
+      CHECKPOINT_RETENTION_DAYS: "${CHECKPOINT_RETENTION_DAYS:-7.0}"
+      CHECKPOINT_KEEP_LAST: "${CHECKPOINT_KEEP_LAST:-8}"
+      TRACE_LOG_MAX_BYTES: "${TRACE_LOG_MAX_BYTES:-10485760}"
+      MCP_LOG_MAX_BYTES: "${MCP_LOG_MAX_BYTES:-10485760}"
     volumes:
       - refund_data:/app/data
     restart: unless-stopped
+    # 容器资源限额（防止异常死循环或快照膨胀把宿主机拖垮；可在 .env 用 DOCKER_MEM_LIMIT / DOCKER_CPUS 覆盖）
+    mem_limit: "${DOCKER_MEM_LIMIT:-1g}"
+    cpus: "${DOCKER_CPUS:-2.0}"
 
 volumes:
   refund_data:

@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -18,11 +17,13 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
 from typing import Any
 
 import httpx
@@ -31,8 +32,11 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
+from refund_pilot.agent.checkpoint_gc import init_checkpoint_db_pragmas, prune_checkpoints_sync
 from refund_pilot.agent.graph import build_agent_graph, extract_text
 from refund_pilot.agent.llm import OfflineScriptedChatModel, build_llm
+from refund_pilot.agent.mcp_pool import MCPSessionPool
+from refund_pilot.agent.trace_log import AsyncTraceWriter
 from refund_pilot.config import ROOT_DIR, Settings, get_settings
 from refund_pilot.repository.feishu_bitable import BitableMirror
 from refund_pilot.repository.sqlite_repo import SQLiteRepository
@@ -76,10 +80,12 @@ class AgentService:
         mcp_port: int | None = None,
         trace_enabled: bool = True,
         model_override: Any = None,           # 测试专用：注入自定义 BaseChatModel 验证特定工具调用序列
+        mcp_pool_size: int | None = None,     # HTTP 模式常驻 MCP 会话池大小（默认取 Settings.mcp_session_pool_size）
     ):
         self.s = settings or get_settings()
         self.s.ensure_dirs()
         self._model_override = model_override
+        self.mcp_pool_size = max(1, min(16, int(mcp_pool_size if mcp_pool_size is not None else self.s.mcp_session_pool_size)))
         # 每次服务启动生成一次性随机 MCP 访问令牌（不落盘、不进命令行参数、不写日志）
         self._mcp_auth_token = secrets.token_urlsafe(32)
         self.use_mock_llm = use_mock_llm
@@ -93,10 +99,17 @@ class AgentService:
             seed_builtin_demo_orders(self.repo)
         self.bitable_mirror = BitableMirror(self.s)
         self._mcp_proc: subprocess.Popen | None = None
-        self._mcp_log_fh: Any = None
+        self._mcp_log_handler: RotatingFileHandler | None = None
+        self._mcp_log_lock = threading.Lock()
+        self._mcp_log_threads: list[threading.Thread] = []
         self._mcp_log_file = os.path.join(os.path.dirname(self.s.sqlite_path), "mcp_server.log")
         self._mcp_shared_env: dict[str, str] = {}
+        self._mcp_pool: MCPSessionPool | None = None
         self._mcp_supervisor_task: asyncio.Task | None = None
+        self._checkpoint_gc_task: asyncio.Task | None = None
+        self._active_thread_ids: set[str] = set()
+        self._trace_writer: AsyncTraceWriter | None = None
+        self._trace_writer_lock = threading.Lock()
         self._closing = False
         self._mcp_restart_count = 0
         self._checkpointer_cm: Any = None
@@ -124,25 +137,65 @@ class AgentService:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
 
-    def _ensure_mcp_log_handle(self) -> None:
-        if self._mcp_log_fh is None or getattr(self._mcp_log_fh, "closed", True):
-            # 句柄需跨子进程整个生命周期持有，统一在 close() 中释放
-            self._mcp_log_fh = open(self._mcp_log_file, "a", encoding="utf-8")  # noqa: SIM115
+    def _ensure_mcp_log_handler(self) -> RotatingFileHandler:
+        with self._mcp_log_lock:
+            if self._mcp_log_handler is None:
+                handler = RotatingFileHandler(
+                    self._mcp_log_file,
+                    maxBytes=max(64 * 1024, int(self.s.mcp_log_max_bytes)),
+                    backupCount=max(1, int(self.s.mcp_log_backup_count)),
+                    encoding="utf-8",
+                )
+                handler.setFormatter(logging.Formatter("%(message)s"))
+                self._mcp_log_handler = handler
+            return self._mcp_log_handler
+
+    def _pump_mcp_pipe(self, pipe: Any) -> None:
+        """后台线程持续排空子进程 stdout/stderr 管道（防 PIPE 缓冲写满导致子进程卡死），写入轮转日志。"""
+        if pipe is None:
+            return
+        try:
+            for line in pipe:
+                msg = line.rstrip("\r\n")
+                if not msg:
+                    continue
+                with self._mcp_log_lock:
+                    handler = self._mcp_log_handler
+                    if handler is not None:
+                        handler.handle(logging.LogRecord("refund_mcp_server", logging.INFO, self._mcp_log_file, 0, msg, None, None))
+        except Exception:
+            pass
+        finally:
+            with suppress(Exception):
+                pipe.close()
 
     def _spawn_mcp_subprocess(self) -> None:
-        """拉起 HTTP 模式 MCP 子进程（启动与崩溃自愈共用同一端口与随机令牌）。"""
-        self._ensure_mcp_log_handle()
+        """拉起 HTTP 模式 MCP 子进程（启动与崩溃自愈共用同一端口与随机令牌）。
+
+        stdout/stderr 经 PIPE 由父进程后台泵线程写入 RotatingFileHandler：即使单个子进程长期运行，
+        日志也能在运行途中安全轮转（Windows 下无法直接重命名仍被子进程句柄占用的文件，故采用 PIPE 泵方案）。
+        """
+        self._ensure_mcp_log_handler()
         env = dict(os.environ, **self._mcp_shared_env)
-        self._mcp_proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [
                 sys.executable, "-m", "refund_pilot.mcp_server.server",
                 "--transport", "http", "--host", "127.0.0.1", "--port", str(self.mcp_port),
             ],
             cwd=str(ROOT_DIR),
             env=env,
-            stdout=self._mcp_log_fh,
-            stderr=self._mcp_log_fh,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
+        self._mcp_proc = proc
+        t = threading.Thread(target=self._pump_mcp_pipe, args=(proc.stdout,), name=f"mcp-log-pump-{proc.pid}", daemon=True)
+        self._mcp_log_threads = [x for x in self._mcp_log_threads if x.is_alive()]
+        self._mcp_log_threads.append(t)
+        t.start()
 
     def _http_conn_cfg(self) -> dict[str, Any]:
         return {
@@ -194,8 +247,8 @@ class AgentService:
     async def _mcp_supervise_loop(self) -> None:
         """后台守护 MCP 子进程：异常退出时指数退避自动拉起（1s→2s→4s…上限 30s，稳定 60s 后重置退避）。
 
-        由于 MultiServerMCPClient 为无状态连接（每次工具调用新建会话），重启后保持同端口与同随机令牌，
-        已构建的 LangGraph、Checkpointer 以及挂起中的审批 interrupt 均无需重建，自动恢复可用。
+        重启保持同端口与同随机令牌，LangGraph 与 Checkpointer 无需重建；拉起就绪后主动调用
+        常驻会话池 reconnect_all() 刷新槽位会话，挂起中的审批 interrupt 恢复时即可直接使用新会话。
         """
         backoff = 1.0
         last_healthy = time.monotonic()
@@ -221,6 +274,9 @@ class AgentService:
                 if not await self._wait_mcp_ready():
                     raise RuntimeError(f"重启后 MCP 握手未就绪：{self._read_mcp_log_tail(8)}")
                 last_healthy = time.monotonic()
+                if self._mcp_pool is not None:
+                    with suppress(Exception):
+                        await asyncio.wait_for(self._mcp_pool.reconnect_all(), timeout=20.0)
                 logger.info("MCP 工具子进程自动重启成功（pid=%s，第 %d 次重启），挂起审批状态不受影响", self._mcp_proc.pid, self._mcp_restart_count)
                 self._log_event({
                     "type": "mcp_process_restarted", "timestamp": self._ts(),
@@ -285,21 +341,45 @@ class AgentService:
         client = MultiServerMCPClient(conn_cfg)
         mcp_tools = None
         last_err: Exception | None = None
-        for _ in range(60):
-            try:
-                mcp_tools = await client.get_tools()
-                break
-            except Exception as e:
-                last_err = e
+        if self.mcp_transport == "http":
+            # HTTP 模式使用常驻会话池：消除每次工具调用重复握手，崩溃重启后由池自动重连
+            pool = MCPSessionPool(client, server_name="refund", pool_size=self.mcp_pool_size)
+            for _ in range(20):
+                try:
+                    mcp_tools = await pool.start()
+                    if mcp_tools:
+                        self._mcp_pool = pool
+                        break
+                    mcp_tools = None
+                except Exception as e:
+                    last_err = e
+                    await pool.aclose()
                 await asyncio.sleep(0.25)
+        else:
+            # stdio 会话绑定子进程管道，池化会派生多份重复子进程，因此保持按需无状态连接
+            for _ in range(60):
+                try:
+                    mcp_tools = await client.get_tools()
+                    break
+                except Exception as e:
+                    last_err = e
+                    await asyncio.sleep(0.25)
         if mcp_tools is None:
             tail = self._read_mcp_log_tail()
             await self.close()
             raise RuntimeError(f"无法连接 MCP 工具服务：{last_err}\n最近子进程日志：\n{tail}")
 
-        # 2. 打开异步 SQLite Checkpointer
+        # 2. 打开异步 SQLite Checkpointer（启用 WAL 与增量自动回收，降低读写互斥与碎片）
+        try:
+            await asyncio.to_thread(init_checkpoint_db_pragmas, self.s.checkpoint_db_path)
+        except Exception as e:
+            logger.warning("Checkpoint 数据库 PRAGMA 预初始化未完成（将继续使用默认配置）：%s", e)
         self._checkpointer_cm = AsyncSqliteSaver.from_conn_string(self.s.checkpoint_db_path)
         self.checkpointer = await self._checkpointer_cm.__aenter__()
+        for pragma in ("PRAGMA synchronous=NORMAL", "PRAGMA busy_timeout=30000"):
+            with suppress(Exception):
+                cur = await self.checkpointer.conn.execute(pragma)
+                await cur.close()
 
         # 3. 构建 LLM 与图（未配置 API Key 时自动降级离线演示模型，保证零配置开箱体验）
         if self._model_override is not None:
@@ -318,6 +398,10 @@ class AgentService:
         )
         if self.mcp_transport == "http" and self._mcp_supervisor_task is None:
             self._mcp_supervisor_task = asyncio.create_task(self._mcp_supervise_loop(), name="mcp-supervisor")
+        if self.s.checkpoint_cleanup_enabled and self._checkpoint_gc_task is None:
+            self._checkpoint_gc_task = asyncio.create_task(self._checkpoint_gc_loop(), name="checkpoint-gc")
+        if self.trace_enabled:
+            self._ensure_trace_writer()
 
     def _read_mcp_log_tail(self, lines: int = 20) -> str:
         try:
@@ -327,17 +411,57 @@ class AgentService:
         except OSError:
             return "(无法读取日志文件)"
 
+    async def _checkpoint_gc_loop(self) -> None:
+        """后台定期清理超期 checkpoint（启动后先做一次存量清理，清理动作放到线程池执行）。"""
+        interval = max(1.0, float(self.s.checkpoint_gc_interval_seconds))
+        delay = min(15.0, max(0.5, interval / 10.0))
+        while not self._closing:
+            try:
+                await asyncio.sleep(delay)
+                delay = interval
+                if self._closing:
+                    break
+                stats = await self.cleanup_checkpoints()
+                if stats.get("deleted_checkpoints", 0) > 0:
+                    logger.info(
+                        "Checkpoint 空间治理：清理超期旧快照 %d 条、关联写入 %d 行",
+                        stats["deleted_checkpoints"], stats["deleted_writes"],
+                    )
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning("Checkpoint 定期清理失败（下一轮继续）：%s", e)
+
+    async def cleanup_checkpoints(self) -> dict[str, int]:
+        """立即执行一轮检查点保留窗口清理（线程池执行，绝不删挂起审批恢复所需的最新快照）。"""
+        protected = set(self._active_thread_ids)
+        return await asyncio.to_thread(
+            prune_checkpoints_sync,
+            self.s.checkpoint_db_path,
+            self.s.checkpoint_retention_days,
+            self.s.checkpoint_keep_last,
+            protected,
+        )
+
     async def close(self) -> None:
         self._closing = True
-        if self._mcp_supervisor_task is not None:
-            self._mcp_supervisor_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await self._mcp_supervisor_task
-            self._mcp_supervisor_task = None
-        with suppress(Exception):
+        for task_attr in ("_mcp_supervisor_task", "_checkpoint_gc_task"):
+            task = getattr(self, task_attr)
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+                setattr(self, task_attr, None)
+        with suppress(asyncio.CancelledError, Exception):
             await self.bitable_mirror.drain(timeout=3.0)
+        # 先关闭常驻会话池（此时 MCP 子进程尚在，流可正常收尾），再关 checkpointer 与子进程
+        # 注意必须同时 suppress CancelledError：否则池关闭异常会中断后续 MCP 子进程 terminate，产生孤儿进程
+        if self._mcp_pool is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await self._mcp_pool.aclose()
+            self._mcp_pool = None
         if self._checkpointer_cm is not None:
-            with suppress(Exception):
+            with suppress(asyncio.CancelledError, Exception):
                 await self._checkpointer_cm.__aexit__(None, None, None)
             self._checkpointer_cm = None
             self.checkpointer = None
@@ -350,10 +474,22 @@ class AgentService:
                 with suppress(Exception):
                     self._mcp_proc.kill()
             self._mcp_proc = None
-        if self._mcp_log_fh is not None:
+        # 子进程退出后管道 EOF，泵线程自然排空收尾，再关闭轮转日志句柄
+        for t in self._mcp_log_threads:
             with suppress(Exception):
-                self._mcp_log_fh.close()
-            self._mcp_log_fh = None
+                t.join(timeout=2.0)
+        self._mcp_log_threads.clear()
+        with self._mcp_log_lock:
+            if self._mcp_log_handler is not None:
+                with suppress(Exception):
+                    self._mcp_log_handler.close()
+                self._mcp_log_handler = None
+        with self._trace_writer_lock:
+            writer = self._trace_writer
+            self._trace_writer = None
+        if writer is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.to_thread(writer.close, 3.0)
 
     @asynccontextmanager
     async def _session_guard(self, session_id: str) -> AsyncIterator[None]:
@@ -366,7 +502,14 @@ class AgentService:
             self._session_lock_refs[session_id] = self._session_lock_refs.get(session_id, 0) + 1
         try:
             async with lock:
-                yield
+                # 兼容测试中通过 __new__ 裸构造的服务实例（未走 __init__）
+                if not hasattr(self, "_active_thread_ids"):
+                    self._active_thread_ids = set()
+                self._active_thread_ids.add(session_id)
+                try:
+                    yield
+                finally:
+                    self._active_thread_ids.discard(session_id)
         finally:
             async with self._locks_guard:
                 remaining = self._session_lock_refs.get(session_id, 1) - 1
@@ -389,14 +532,25 @@ class AgentService:
                     out.append(intr.value)
         return out
 
+    def _ensure_trace_writer(self) -> AsyncTraceWriter | None:
+        if not self.trace_enabled:
+            return None
+        with self._trace_writer_lock:
+            if self._trace_writer is None or self._trace_writer._closed:
+                self._trace_writer = AsyncTraceWriter(
+                    self.s.trace_log_path,
+                    max_bytes=self.s.trace_log_max_bytes,
+                    backup_count=self.s.trace_log_backup_count,
+                )
+            return self._trace_writer
+
     def _log_event(self, event: dict[str, Any]) -> None:
         if not self.trace_enabled:
             return
-        try:
-            with open(self.s.trace_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
-        except OSError:
-            pass
+        writer = self._ensure_trace_writer()
+        if writer is not None:
+            # 非阻塞内存队列投递：不在事件循环线程执行任何磁盘 open/write 系统调用
+            writer.log(event)
 
     def _emit(self, cb: EventCallback | None, event: dict[str, Any]) -> None:
         self._log_event(event)
