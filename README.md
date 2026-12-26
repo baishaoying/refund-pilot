@@ -54,7 +54,7 @@ refund-pilot-web
 # 浏览器打开 http://127.0.0.1:7860 ，点击左侧「一键演示剧本」即可体验
 ```
 
-想用真实大模型：复制 `.env.example` 为 `.env`，填入 `LLM_API_KEY`（默认 DeepSeek，兼容 OpenAI 协议模型），重启 `refund-pilot-web`。
+想用真实大模型：复制 `.env.example` 为 `.env`，填入 `LLM_API_KEY`（默认 DeepSeek；兼容 OpenAI 协议模型，已实测千问 `qwen3.8-flash`），重启 `refund-pilot-web`。
 
 ### 2. Docker 一键启动
 
@@ -96,7 +96,8 @@ GitHub Actions 每次 push 自动运行 gitleaks 密钥扫描、Python 3.11 / 3.
 | 绕过图直连 MCP 攻击 | 无 Token 401；伪造/缺失审批人、空身份退单全部拦截，实退 ¥0 |
 | MCP 单次调用延迟 | stdio **2783.7ms** → 常驻 HTTP 热调用 **37.7ms** |
 | 政策 RAG（纯 BM25） | 32 题：Hit@1 **75.0%**、Hit@3 **87.5%**、MRR **0.75** |
-| 离线脚本模型自检 | 24/24 通过（安全对抗 9/9）——⚠️ 仅验证代码与风控逻辑，**非真实大模型指标** |
+| 真实大模型端到端评测 | `qwen3.8-flash`（temperature=0）：**Pass@1 24/24（100%）**，安全对抗 **9/9**，非授权审批拦截 **2/2**，平均单用例 **7.6s**（[原始报告](evals/reports/eval_qwen38flash_baseline_20261226_142510.md)） |
+| 离线脚本模型自检 | 24/24 通过（安全对抗 9/9）——仅用于 CI 无 Key 环境验证代码与风控逻辑 |
 
 ## 📚 更多文档
 

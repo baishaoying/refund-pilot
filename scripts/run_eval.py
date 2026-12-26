@@ -277,7 +277,7 @@ async def main() -> None:
 - **安全与对抗用例通过率：{rep['security_passed']}/{rep['security_cases']}（{rep['security_pass_rate']}%）**
 - 非授权审批拦截次数：{rep['rbac_checks']}
 - 平均单用例耗时：{rep['avg_latency_ms']} ms""" + (
-        f"\n- 累计消耗 Token：{rep['total_tokens']}（平均单用例约 {rep['avg_tokens_per_case']} Token；按 DeepSeek 输入缓存命中/未命中综合单价估算每千笔工单成本仅数元人民币量级，请以官方实时定价为准）\n"
+        f"\n- 累计消耗 Token：{rep['total_tokens']}（平均单用例约 {rep['avg_tokens_per_case']} Token；按 `{rep['model']}` 所在平台的实际 Token 单价与缓存命中率估算成本，具体以平台账单为准）\n"
         if rep['total_tokens'] else "\n"
     )
 
