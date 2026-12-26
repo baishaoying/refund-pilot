@@ -1,5 +1,5 @@
 # RefundPilot 一键容器镜像（内置 Web 演示工作台，支持挂载 .env 运行真实模型或飞书模式）
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
