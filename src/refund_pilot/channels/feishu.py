@@ -115,12 +115,15 @@ class FeishuChannel:
             content_obj = json.loads(msg.content)
             text = str(content_obj.get("text", "")).strip()
             # 群聊中清理 @机器人 占位符（@_user_1 等），并且只在被 @ 时响应，避免群里闲聊打扰
-            if chat_type == "group":
-                if "@" not in text and "@_user_" not in text and "mentions" not in str(getattr(msg, "mentions", "")):
-                    # 群聊未 @ 机器人不响应
-                    mentions = getattr(msg, "mentions", None)
-                    if not mentions:
-                        return
+            # 群聊未 @ 机器人不响应
+            if (
+                chat_type == "group"
+                and "@" not in text
+                and "@_user_" not in text
+                and "mentions" not in str(getattr(msg, "mentions", ""))
+                and not getattr(msg, "mentions", None)
+            ):
+                return
             text = re.sub(r"@_user_\d+", "", text).strip()
             if not text:
                 return

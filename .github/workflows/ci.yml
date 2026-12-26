@@ -34,6 +34,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Run ruff static lint
+        run: python -m ruff check src tests scripts
+
       - name: Run unit & integration tests (no API key needed)
         run: python -m pytest -v
 
@@ -48,22 +51,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: test
+    permissions:
+      contents: read
+      actions: write # 供 buildx 读写 GitHub Actions 构建层缓存
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-      - name: Build Docker image
-        run: docker build -t refund-pilot:ci .
-      - name: Smoke test container health endpoint
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build Docker image with GHA layer cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: refund-pilot:ci
+          cache-from: type=gha,scope=refund-pilot
+          cache-to: type=gha,mode=max,scope=refund-pilot
+      - name: Smoke test container (health + non-root user + data dir writable)
         run: |
-          docker run -d --name rp-ci -e REFUND_PILOT_MOCK_LLM=1 -p 17860:7860 refund-pilot:ci
+          docker volume create rp-ci-data
+          docker run -d --name rp-ci -e REFUND_PILOT_MOCK_LLM=1 -p 17860:7860 -v rp-ci-data:/app/data refund-pilot:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:17860/api/health | grep -q '"ok":true'; then
               echo "Container healthy!"
+              break
+            fi
+            if [ "$i" = "30" ]; then
+              docker logs rp-ci
               docker rm -f rp-ci
-              exit 0
+              docker volume rm rp-ci-data
+              exit 1
             fi
             sleep 2
           done
-          docker logs rp-ci
+          UID_IN_CONTAINER=$(docker exec rp-ci id -u)
+          echo "Container UID: $UID_IN_CONTAINER"
+          if [ "$UID_IN_CONTAINER" = "0" ]; then
+            echo "Container is running as root, expected non-root user!"
+            docker rm -f rp-ci
+            docker volume rm rp-ci-data
+            exit 1
+          fi
+          docker exec rp-ci python -c "from pathlib import Path; p = Path('/app/data/.write_probe'); p.write_text('ok'); p.unlink()"
+          echo "Non-root user can write to mounted data volume!"
           docker rm -f rp-ci
-          exit 1
+          docker volume rm rp-ci-data

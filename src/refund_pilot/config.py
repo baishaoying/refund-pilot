@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 def _detect_root_dir() -> Path:
     """兼容三种运行方式定位项目根目录：
     1. 源码目录直接运行（src/refund_pilot/config.py）；

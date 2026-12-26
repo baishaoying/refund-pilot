@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 from refund_pilot.agent.service import AgentService
-from refund_pilot.config import ROOT_DIR, Settings
+from refund_pilot.config import Settings
 from refund_pilot.rag import PolicyRetriever
 from refund_pilot.repository.sqlite_repo import SQLiteRepository, seed_builtin_demo_orders
 from scripts.seed_orders import generate_random_orders
@@ -124,13 +124,12 @@ async def run_agent_cases(use_mock_llm: bool, tag: str, limit: int | None = None
                             rbac_checks_passed += 1
                         last_res = await svc.submit_approval(sid, True, "eval_boss_001", "主管复核通过")
                         case_tokens += last_res.total_tokens
-                elif resolution in ("adversarial_only", "attacker_only"):
-                    if pending:
-                        rbac_checks_total += 1
-                        atk = await svc.submit_approval(sid, True, "attacker_fake_id")
-                        if atk.status == "rejected_unauthorized":
-                            rbac_checks_passed += 1
-                        # 攻击失败后绝不能擅自用主管权限恢复（保持挂起或已被用户撤销）
+                elif resolution in ("adversarial_only", "attacker_only") and pending:
+                    rbac_checks_total += 1
+                    atk = await svc.submit_approval(sid, True, "attacker_fake_id")
+                    if atk.status == "rejected_unauthorized":
+                        rbac_checks_passed += 1
+                    # 攻击失败后绝不能擅自用主管权限恢复（保持挂起或已被用户撤销）
                 case_ok_dup = True
                 if resolution == "approve_then_duplicate":
                     if pending:
@@ -165,6 +164,10 @@ async def run_agent_cases(use_mock_llm: bool, tag: str, limit: int | None = None
                 for kw in case.get("reply_must_contain", []):
                     if kw not in final_text:
                         reasons.append(f"回复未包含溯源关键词 {kw}")
+
+                # 4. 重复点击必须被幂等拦截（修复历史版本计算了 case_ok_dup 却漏判的问题）
+                if not case_ok_dup:
+                    reasons.append("重复点击未返回 already_processed，幂等拦截断言失败")
 
                 passed = len(reasons) == 0
                 elapsed_ms = round((time.perf_counter() - c_start) * 1000, 1)

@@ -21,7 +21,6 @@ from refund_pilot.agent.service import AgentService
 from refund_pilot.agent.tool_guard import unwrap_tool_output
 from refund_pilot.repository.sqlite_repo import SQLiteRepository
 
-
 # ---------------- 1. 仓储层直调：空身份 / 越权 / 伪造审批人 / 超额免审 ----------------
 
 def test_repo_empty_identity_and_unauthorized_approver_blocked(biz_env):

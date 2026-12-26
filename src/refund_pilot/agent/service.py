@@ -19,10 +19,11 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 from langchain_core.messages import AIMessage, HumanMessage
@@ -34,7 +35,7 @@ from refund_pilot.agent.graph import build_agent_graph, extract_text
 from refund_pilot.agent.llm import OfflineScriptedChatModel, build_llm
 from refund_pilot.config import ROOT_DIR, Settings, get_settings
 from refund_pilot.repository.feishu_bitable import BitableMirror
-from refund_pilot.repository.sqlite_repo import SQLiteRepository, get_repository
+from refund_pilot.repository.sqlite_repo import SQLiteRepository
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ class AgentService:
         self.checkpointer: AsyncSqliteSaver | None = None
         self.graph: Any = None
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_lock_refs: dict[str, int] = {}
         self._locks_guard = asyncio.Lock()
 
     @staticmethod
@@ -111,7 +113,7 @@ class AgentService:
                     continue
         return preferred
 
-    async def __aenter__(self) -> "AgentService":
+    async def __aenter__(self) -> AgentService:
         await self.start()
         return self
 
@@ -148,7 +150,8 @@ class AgentService:
         }
         if self.mcp_transport == "http":
             env = dict(os.environ, **shared_env)
-            self._mcp_log_fh = open(self._mcp_log_file, "a", encoding="utf-8")
+            # 句柄需跨子进程整个生命周期持有，统一在 close() 中释放
+            self._mcp_log_fh = open(self._mcp_log_file, "a", encoding="utf-8")  # noqa: SIM115
             self._mcp_proc = subprocess.Popen(
                 [
                     sys.executable, "-m", "refund_pilot.mcp_server.server",
@@ -235,7 +238,7 @@ class AgentService:
 
     def _read_mcp_log_tail(self, lines: int = 20) -> str:
         try:
-            with open(self._mcp_log_file, "r", encoding="utf-8", errors="replace") as f:
+            with open(self._mcp_log_file, encoding="utf-8", errors="replace") as f:
                 content = f.readlines()[-lines:]
             return "".join(content).strip() or "(日志为空)"
         except OSError:
@@ -243,10 +246,8 @@ class AgentService:
 
     async def close(self) -> None:
         if self._checkpointer_cm is not None:
-            try:
+            with suppress(Exception):
                 await self._checkpointer_cm.__aexit__(None, None, None)
-            except Exception:
-                pass
             self._checkpointer_cm = None
             self.checkpointer = None
         self.graph = None
@@ -255,23 +256,34 @@ class AgentService:
                 self._mcp_proc.terminate()
                 self._mcp_proc.wait(timeout=5)
             except Exception:
-                try:
+                with suppress(Exception):
                     self._mcp_proc.kill()
-                except Exception:
-                    pass
             self._mcp_proc = None
         if self._mcp_log_fh is not None:
-            try:
+            with suppress(Exception):
                 self._mcp_log_fh.close()
-            except Exception:
-                pass
             self._mcp_log_fh = None
 
-    async def _get_lock(self, session_id: str) -> asyncio.Lock:
+    @asynccontextmanager
+    async def _session_guard(self, session_id: str) -> AsyncIterator[None]:
+        """按会话串行化执行，并在无持有者、无等待者时自动回收锁对象，避免长期运行内存膨胀。"""
         async with self._locks_guard:
-            if session_id not in self._session_locks:
-                self._session_locks[session_id] = asyncio.Lock()
-            return self._session_locks[session_id]
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._session_locks[session_id] = lock
+            self._session_lock_refs[session_id] = self._session_lock_refs.get(session_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            async with self._locks_guard:
+                remaining = self._session_lock_refs.get(session_id, 1) - 1
+                if remaining <= 0 and not lock.locked():
+                    self._session_locks.pop(session_id, None)
+                    self._session_lock_refs.pop(session_id, None)
+                else:
+                    self._session_lock_refs[session_id] = remaining
 
     @staticmethod
     def _cfg(session_id: str) -> dict[str, Any]:
@@ -326,10 +338,9 @@ class AgentService:
         if self.graph is None:
             raise RuntimeError("AgentService 尚未启动，请先 await start()")
         sid = session_id or f"sess_{user_id}"
-        lock = await self._get_lock(sid)
         t0 = time.perf_counter()
 
-        async with lock:
+        async with self._session_guard(sid):
             self._emit(on_event, {"type": "user_input", "timestamp": self._ts(), "session_id": sid, "user_id": user_id, "text": text})
 
             # 0. 身份绑定 / 解绑指令（确定性处理，不消耗 Token）
@@ -421,9 +432,7 @@ class AgentService:
             raise RuntimeError("AgentService 尚未启动")
         t0 = time.perf_counter()
         sid = thread_id
-        lock = await self._get_lock(sid)
-
-        async with lock:
+        async with self._session_guard(sid):
             # 1. RBAC：审批人身份必须在主管白名单中
             if approver_id not in self.s.supervisor_id_set:
                 ev = {"type": "unauthorized_approval", "timestamp": self._ts(), "thread_id": sid, "actor": approver_id}
@@ -619,8 +628,7 @@ class AgentService:
         if self.graph is None:
             raise RuntimeError("AgentService 尚未启动")
         sid = session_id or f"sess_{user_id}"
-        lock = await self._get_lock(sid)
-        async with lock:
+        async with self._session_guard(sid):
             ev_in = {"type": "user_input", "timestamp": self._ts(), "session_id": sid, "user_id": user_id, "text": text}
             self._log_event(ev_in)
             yield ev_in
@@ -677,8 +685,7 @@ class AgentService:
         if self.graph is None:
             raise RuntimeError("AgentService 尚未启动")
         sid = thread_id
-        lock = await self._get_lock(sid)
-        async with lock:
+        async with self._session_guard(sid):
             t0 = time.perf_counter()
             if approver_id not in self.s.supervisor_id_set:
                 ev = {"type": "unauthorized_approval", "timestamp": self._ts(), "thread_id": sid, "actor": approver_id}
@@ -709,4 +716,4 @@ class AgentService:
 
     @staticmethod
     def _ts() -> str:
-        return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        return datetime.now(UTC).astimezone().isoformat(timespec="seconds")

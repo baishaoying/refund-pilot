@@ -14,8 +14,8 @@ import json
 import logging
 import operator
 import time
-from datetime import datetime, timezone
-from typing import Any, Annotated, TypedDict
+from datetime import UTC, datetime
+from typing import Annotated, Any, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
@@ -24,10 +24,10 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 
-from refund_pilot.config import Settings
-from refund_pilot.models import RefundQuote
 from refund_pilot.agent.prompts import SYSTEM_PROMPT
 from refund_pilot.agent.tool_guard import wrap_untrusted_tool_output
+from refund_pilot.config import Settings
+from refund_pilot.models import RefundQuote
 from refund_pilot.repository.feishu_bitable import BitableMirror
 from refund_pilot.repository.sqlite_repo import SQLiteRepository
 from refund_pilot.rules import normalize_reason, quote_refund
@@ -59,7 +59,7 @@ class AgentState(TypedDict, total=False):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
 
 
 def _make_tool_message(payload: dict[str, Any], tool_call_id: str, name: str) -> ToolMessage:
@@ -373,7 +373,7 @@ def build_agent_graph(
                         result_payload = {"ok": True, "text": result_payload["raw"]}
                     if name in ("execute_refund",) and result_payload.get("order_id"):
                         mutated_order_ids.add(str(result_payload["order_id"]))
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     result_payload = {"ok": False, "error_code": "TOOL_TIMEOUT", "message": f"工具 {name} 调用超时（>{settings.tool_timeout_seconds}s），请勿立即重复重试，可向顾客说明稍后核实。"}
                 except Exception as e:
                     logger.warning("tool %s failed: %s", name, e)

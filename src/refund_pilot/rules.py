@@ -70,7 +70,6 @@ def quote_refund(
         )
 
     oid = order.order_id
-    auto_limit = auto_limit
 
     # 1. 幂等与状态硬约束（最高优先级）
     if order.status == OrderStatus.REFUNDED:
@@ -144,7 +143,7 @@ def quote_refund(
             return RefundQuote(
                 ok=True, order_id=oid, eligible=False, error_code="WARRANTY_EXPIRED",
                 policy_clause="POL-202",
-                reason_summary=f"该商品签收已超过 365 天保修期，无法提供退款或免费保修服务。",
+                reason_summary="该商品签收已超过 365 天保修期，无法提供退款或免费保修服务。",
             )
 
         # 非数码类目质量/错漏发：30 天内支持

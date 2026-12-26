@@ -23,6 +23,9 @@ pip install -e ".[dev]"
 ## 提交代码前请运行
 
 ```bash
+# 0. 静态代码检查（CI 门禁，必须零告警）
+python -m ruff check src tests scripts
+
 # 1. 全部单元与集成测试（无需 Key，CI 要求 100% 通过）
 python -m pytest -v
 

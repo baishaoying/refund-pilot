@@ -62,7 +62,7 @@ class OfflineScriptedChatModel(BaseChatModel):
     def _llm_type(self) -> str:
         return "offline-scripted-refund-agent"
 
-    def bind_tools(self, tools: Any, **kwargs: Any) -> "OfflineScriptedChatModel":
+    def bind_tools(self, tools: Any, **kwargs: Any) -> OfflineScriptedChatModel:
         return self
 
     def _generate(self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:

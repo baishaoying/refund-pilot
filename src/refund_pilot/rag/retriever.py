@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +55,12 @@ class PolicyRetriever:
         self.tokenized_corpus = [_tokenize(c.content) for c in self.chunks]
         self.bm25 = BM25Okapi(self.tokenized_corpus)
         self.embeddings: np.ndarray | None = None
-        self._cache_path = Path(ROOT_DIR) / "data" / f"emb_cache_{self.s.embedding_model}.json"
+        # 缓存命名空间同时包含 base_url 与模型名（防止同名模型换接口后混用不同向量空间），并净化文件名中的斜杠
+        base_url = self.s.embedding_base_url.rstrip("/")
+        self._cache_ns = f"{base_url}:{self.s.embedding_model}"
+        safe_model = re.sub(r"[^A-Za-z0-9_.-]", "_", self.s.embedding_model)
+        ns_digest = hashlib.sha256(self._cache_ns.encode()).hexdigest()[:10]
+        self._cache_path = Path(ROOT_DIR) / "data" / f"emb_cache_{safe_model}_{ns_digest}.json"
         if self.s.embedding_api_key:
             self._build_embeddings()
 
@@ -70,32 +77,79 @@ class PolicyRetriever:
         data.sort(key=lambda d: d["index"])
         return [d["embedding"] for d in data]
 
+    def _cache_key(self, content: str) -> str:
+        return hashlib.sha256(f"{self._cache_ns}:{content}".encode()).hexdigest()
+
+    def _load_cache(self) -> dict[str, list[float]]:
+        if not self._cache_path.exists():
+            return {}
+        try:
+            data = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning("向量缓存文件损坏，忽略并重新拉取向量：%s", e)
+            return {}
+
+    def _save_cache(self, cache: dict[str, list[float]]) -> None:
+        """先写临时文件再原子替换，避免进程中途退出写坏整份 JSON 缓存。"""
+        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._cache_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, self._cache_path)
+
+    @staticmethod
+    def _vec_len(vec: Any) -> int:
+        return len(vec) if isinstance(vec, list) else 0
+
     def _build_embeddings(self) -> None:
         try:
-            cache: dict[str, list[float]] = {}
-            if self._cache_path.exists():
-                cache = json.loads(self._cache_path.read_text(encoding="utf-8"))
-            vectors: list[list[float]] = []
+            cache = self._load_cache()
+            # 若远端在相同模型名下更换了向量维度，丢弃旧缓存防止新旧向量长度不一致
+            cached_lens = {self._vec_len(v) for v in cache.values() if self._vec_len(v) > 0}
+            if len(cached_lens) > 1:
+                logger.warning("向量缓存中混有不同维度的向量，清空缓存重建")
+                cache = {}
+
+            vectors: list[list[float]] = [[] for _ in self.chunks]
             missing_texts: list[str] = []
-            missing_hashes: list[str] = []
-            for c in self.chunks:
-                h = hashlib.sha256(f"{self.s.embedding_model}:{c.content}".encode()).hexdigest()
-                if h in cache:
-                    vectors.append(cache[h])  # type: ignore[arg-type]
+            missing_idx: list[int] = []
+            for idx, c in enumerate(self.chunks):
+                h = self._cache_key(c.content)
+                vec = cache.get(h)
+                if self._vec_len(vec) > 0:
+                    vectors[idx] = vec  # type: ignore[assignment]
                 else:
                     missing_texts.append(c.content)
-                    missing_hashes.append(h)
-                    vectors.append([])
-            if missing_texts:
-                # 分批避免单次请求超长
-                for i in range(0, len(missing_texts), 16):
-                    batch = missing_texts[i:i + 16]
+                    missing_idx.append(idx)
+
+            # 分批拉取缺失向量，每批成功后立即原子落盘，部分失败也能保留已完成进度
+            for i in range(0, len(missing_texts), 16):
+                batch = missing_texts[i:i + 16]
+                embs = self._embed_texts(batch)
+                if len(embs) != len(batch):
+                    raise ValueError(f"Embedding 返回数量不匹配：期望 {len(batch)}，实得 {len(embs)}")
+                for j, emb in enumerate(embs):
+                    pos = missing_idx[i + j]
+                    cache[self._cache_key(self.chunks[pos].content)] = emb
+                    vectors[pos] = emb
+                self._save_cache(cache)
+
+            dims = {len(v) for v in vectors if v}
+            if len(dims) != 1:
+                # 同一模型名下远端更换了向量维度：清空缓存全量重拉一次，仍失败则由外层降级纯 BM25
+                logger.warning("检测到新旧向量维度不一致 %s，清空缓存全量重拉", dims)
+                cache = {}
+                all_texts = [c.content for c in self.chunks]
+                for i in range(0, len(all_texts), 16):
+                    batch = all_texts[i:i + 16]
                     embs = self._embed_texts(batch)
-                    for j, emb in enumerate(embs):
-                        cache[missing_hashes[i + j]] = emb
-                        vectors[i + j] = emb
-                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-                self._cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+                    if len(embs) != len(batch):
+                        raise ValueError(f"Embedding 返回数量不匹配：期望 {len(batch)}，实得 {len(embs)}")
+                    for c, emb in zip(self.chunks[i:i + 16], embs, strict=True):
+                        cache[self._cache_key(c.content)] = emb
+                self._save_cache(cache)
+                vectors = [cache[self._cache_key(c.content)] for c in self.chunks]
+
             mat = np.asarray(vectors, dtype=np.float32)
             norms = np.linalg.norm(mat, axis=1, keepdims=True)
             norms[norms == 0] = 1.0

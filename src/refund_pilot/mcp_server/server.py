@@ -200,6 +200,7 @@ def main() -> None:
         # Streamable HTTP 长驻模式：进程常驻内存，避免 stdio 每次调用冷启动
         # 通道安全：挂载 Bearer Token 鉴权 ASGI 中间件，Token 从环境变量读取（避免 CLI 参数在进程列表中泄露）
         from starlette.middleware import Middleware
+
         from refund_pilot.mcp_server.auth import McpBearerAuthMiddleware
 
         token = os.environ.get("MCP_AUTH_TOKEN", "").strip()

@@ -78,7 +78,8 @@ refund-pilot-feishu
 ## ✅ 测试与评测
 
 ```bash
-pytest -v                                              # 29 项测试（无需 API Key）
+ruff check src tests scripts                             # 静态代码检查（CI 门禁）
+pytest -v                                              # 33 项测试（无需 API Key）
 python scripts/run_eval.py --mock-llm --min-pass-rate 100  # 24 条离线评测门禁
 python scripts/run_eval.py --rag-only                  # 32 题 RAG 检索基线
 python scripts/run_eval.py --tag baseline              # 真实模型评测（需配置 LLM_API_KEY）
@@ -88,7 +89,7 @@ GitHub Actions 每次 push 自动运行 Python 3.11 / 3.13 测试、离线评测
 
 | 指标 | 实测结果 |
 |---|---|
-| 自动化测试 / 并发防重 | **pytest 29/29 通过**；10 并发退款仅 1 笔成功、9 笔幂等拦截 |
+| 自动化测试 / 并发防重 | **pytest 33/33 通过 + ruff 零告警**；10 并发退款仅 1 笔成功、9 笔幂等拦截 |
 | 绕过图直连 MCP 攻击 | 无 Token 401；伪造/缺失审批人、空身份退单全部拦截，实退 ¥0 |
 | MCP 单次调用延迟 | stdio **2783.7ms** → 常驻 HTTP 热调用 **37.7ms** |
 | 政策 RAG（纯 BM25） | 32 题：Hit@1 **75.0%**、Hit@3 **87.5%**、MRR **0.75** |

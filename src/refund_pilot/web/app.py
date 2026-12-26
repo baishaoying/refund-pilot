@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from refund_pilot import __version__
 from refund_pilot.agent.service import AgentService
 from refund_pilot.config import Settings, get_settings
 
@@ -71,7 +72,7 @@ def create_web_app(
     app = FastAPI(
         title="RefundPilot Web Console",
         description="人机协同售后审批数字员工演示台：LangGraph HITL + FastMCP + RBAC 幂等防重",
-        version="0.3.0",
+        version=__version__,
         lifespan=lifespan,
     )
     app.state.svc = svc

@@ -23,7 +23,13 @@ RUN pip install --no-cache-dir .
 COPY scripts ./scripts
 COPY evals ./evals
 
-RUN mkdir -p /app/data
+# 非 root 用户运行（最小权限原则）；命名卷首次挂载会继承 /app/data 的所有者权限
+RUN groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid appuser --create-home --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app/data \
+    && chown -R appuser:appuser /app
+USER appuser
+
 EXPOSE 7860
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \

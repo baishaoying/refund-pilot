@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "refund-pilot"
-version = "0.3.0"
+version = "0.3.1"
 description = "RefundPilot - Production-oriented after-sales Agent with LangGraph HITL, FastMCP tools, RBAC idempotency and Feishu interactive cards"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -48,6 +48,7 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
+    "ruff>=0.8.0",
 ]
 
 [project.scripts]
@@ -78,3 +79,20 @@ filterwarnings = [
     "ignore:datetime.datetime.utcfromtimestamp.*:DeprecationWarning:lark_oapi.*",
     "ignore::SyntaxWarning:jieba.*",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+# 聚焦真实缺陷与可维护性：语法/未定义名、未使用导入与变量、导入排序、现代 Python 语法、自赋值等
+select = ["E4", "E7", "E9", "F", "I", "UP", "SIM", "PLW"]
+ignore = [
+    "SIM117",  # 多层异步上下文嵌套在测试与资源管理中更显式易读
+    "PLW0603",  # 配置与仓储单例刻意使用模块级缓存
+    "UP042",   # 保留 (str, Enum) 混用，避免 StrEnum 改变 str()/格式化输出格式
+]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*.py" = ["E402"]  # 脚本入口允许先引导 src 路径再导入包
+"tests/conftest.py" = ["E402"]
