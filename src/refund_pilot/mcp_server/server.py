@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import sys
+import threading
+import time
 from typing import Any
 
 from fastmcp import FastMCP
@@ -34,6 +36,7 @@ mcp = FastMCP(name="refund-pilot-tools")
 
 _repo = None
 _retriever = None
+_retriever_lock = threading.Lock()
 
 
 def _get_repo():
@@ -44,9 +47,12 @@ def _get_repo():
 
 
 def _get_retriever() -> PolicyRetriever:
+    # 加锁惰性单例：防止并发 search_policy 同时触发重复 Embedding 拉取与向量矩阵构建
     global _retriever
     if _retriever is None:
-        _retriever = PolicyRetriever(get_settings())
+        with _retriever_lock:
+            if _retriever is None:
+                _retriever = PolicyRetriever(get_settings())
     return _retriever
 
 
@@ -195,6 +201,19 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
+
+    # 启动阶段预热检索器（含 BM25 分词与可选 Embedding 缓存拉取），
+    # 避免第一次 search_policy 工具调用因冷启动拉向量超过上层 tool_timeout_seconds（默认 15s）被误判超时。
+    # 预热失败不影响启动：PolicyRetriever 内部已自动降级纯 BM25。
+    try:
+        t_warm = time.perf_counter()
+        retriever = _get_retriever()
+        logger.info(
+            "政策检索器预热完成（条款 %d 条，向量%s启用，耗时 %.0fms）",
+            len(retriever.chunks), "" if retriever.embeddings is not None else "未", (time.perf_counter() - t_warm) * 1000,
+        )
+    except Exception as e:
+        logger.warning("检索器预热异常（首次调用时将重试，BM25 兜底）：%s", e)
 
     if args.transport == "http":
         # Streamable HTTP 长驻模式：进程常驻内存，避免 stdio 每次调用冷启动

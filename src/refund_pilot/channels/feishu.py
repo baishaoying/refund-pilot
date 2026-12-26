@@ -17,6 +17,7 @@ import logging
 import re
 import threading
 from collections import OrderedDict
+from datetime import UTC, datetime
 from typing import Any
 
 import lark_oapi as lark
@@ -24,6 +25,8 @@ from lark_oapi.api.im.v1 import (
     CreateMessageRequest,
     CreateMessageRequestBody,
     P2ImMessageReceiveV1,
+    PatchMessageRequest,
+    PatchMessageRequestBody,
 )
 from lark_oapi.event.callback.model.p2_card_action_trigger import (
     P2CardActionTrigger,
@@ -47,15 +50,22 @@ class FeishuChannel:
             lark.Client.builder()
             .app_id(settings.feishu_app_id)
             .app_secret(settings.feishu_app_secret)
+            .timeout(10.0)
             .build()
         )
         self._bg_loop = asyncio.new_event_loop()
         self._bg_thread = threading.Thread(target=self._run_bg_loop, name="agent-bg-loop", daemon=True)
         self._bg_thread.start()
 
-        # 消息幂等缓存（LRU 500 条，防飞书重推导致同一用户指令执行两次）
+        # 消息与卡片回调幂等缓存（LRU 500 条，防飞书超时重推导致同一指令/点击执行两次）
         self._seen_msg_ids: OrderedDict[str, bool] = OrderedDict()
         self._seen_lock = threading.Lock()
+
+        # 机器人自身身份信息（用于群聊精确识别是否 @ 了本机器人，避免 @ 同事时误触发）
+        self._bot_open_id: str = (settings.feishu_bot_open_id or "").strip()
+        self._bot_name: str = ""
+        self._bot_lock = threading.Lock()
+        self._bot_refreshing = False
 
         handler = (
             lark.EventDispatcherHandler.builder("", "")
@@ -105,7 +115,6 @@ class FeishuChannel:
                 return
 
             chat_id = msg.chat_id
-            chat_type = msg.chat_type
             open_id = sender.sender_id.open_id if sender and sender.sender_id else "unknown"
 
             if msg.message_type != "text":
@@ -114,15 +123,8 @@ class FeishuChannel:
 
             content_obj = json.loads(msg.content)
             text = str(content_obj.get("text", "")).strip()
-            # 群聊中清理 @机器人 占位符（@_user_1 等），并且只在被 @ 时响应，避免群里闲聊打扰
-            # 群聊未 @ 机器人不响应
-            if (
-                chat_type == "group"
-                and "@" not in text
-                and "@_user_" not in text
-                and "mentions" not in str(getattr(msg, "mentions", ""))
-                and not getattr(msg, "mentions", None)
-            ):
+            # 群聊只在明确 @ 了「本机器人」时响应（按 open_id 精确比对 mentions，而非只要含 @ 就触发）
+            if not self._is_bot_mentioned(msg, text):
                 return
             text = re.sub(r"@_user_\d+", "", text).strip()
             if not text:
@@ -137,6 +139,16 @@ class FeishuChannel:
         """主管点击审批卡片按钮：立即返回 toast，后台异步恢复 Agent。"""
         try:
             ev = data.event
+            header = getattr(data, "header", None)
+            dedup_id = (
+                getattr(header, "event_id", "") or getattr(ev, "token", "") or getattr(data, "uuid", "") or ""
+            )
+            if dedup_id and not self._mark_seen(f"card:{dedup_id}"):
+                logger.info("重复卡片回调已忽略: %s", dedup_id)
+                return P2CardActionTriggerResponse({
+                    "toast": {"type": "info", "content": "该审批操作已受理，请勿重复点击。"}
+                })
+
             operator_id = ev.operator.open_id if ev.operator else ""
             action = ev.action
             value = action.value if action and isinstance(action.value, dict) else {}
@@ -145,6 +157,8 @@ class FeishuChannel:
             thread_id = str(value.get("thread_id", "") or "")
             requester_chat_id = str(value.get("rc", "") or "")
             comment = str(value.get("comment", "") or "")
+            context = getattr(ev, "context", None)
+            open_message_id = str(getattr(context, "open_message_id", "") or "") if context else ""
 
             # 第一道即时反馈：非主管白名单直接弹窗拒绝（后台 submit_approval 仍有二次强校验）
             if operator_id not in self.s.supervisor_id_set:
@@ -158,7 +172,9 @@ class FeishuChannel:
                 })
 
             # 投递后台执行，立即返回成功 toast（< 50ms）
-            self._submit_bg(self._handle_approval_async(thread_id, decision_action == "approve", operator_id, comment, requester_chat_id))
+            self._submit_bg(self._handle_approval_async(
+                thread_id, decision_action == "approve", operator_id, comment, requester_chat_id, open_message_id
+            ))
             tip = "已收到【同意退款】指令，正在恢复执行..." if decision_action == "approve" else "已收到【拒绝】指令，正在处理..."
             return P2CardActionTriggerResponse({
                 "toast": {"type": "info", "content": tip}
@@ -168,6 +184,77 @@ class FeishuChannel:
             return P2CardActionTriggerResponse({
                 "toast": {"type": "error", "content": f"系统处理异常：{type(e).__name__}"}
             })
+
+    # ---------------- 机器人身份解析与群聊 @ 判断 ----------------
+
+    def _fetch_bot_identity_sync(self) -> None:
+        """调用飞书 /open-apis/bot/v3/info 获取机器人 open_id 与名称（同步方法，带客户端 10s 超时）。"""
+        if not self._bot_lock.acquire(blocking=False):
+            return
+        try:
+            req = (
+                lark.BaseRequest.builder()
+                .http_method(lark.HttpMethod.GET)
+                .uri("/open-apis/bot/v3/info")
+                .token_types({lark.AccessTokenType.TENANT})
+                .build()
+            )
+            resp = self.api_client.request(req)
+            raw = getattr(resp, "raw", None)
+            content = getattr(raw, "content", b"") if raw is not None else b""
+            payload = json.loads(content.decode("utf-8")) if content else {}
+            bot_info = payload.get("bot") or (payload.get("data") or {}).get("bot") or {}
+            oid = str(bot_info.get("open_id") or "").strip()
+            if oid:
+                self._bot_open_id = oid
+                self._bot_name = str(bot_info.get("app_name") or "").strip()
+                logger.info("已获取机器人身份信息：open_id=%s name=%s", self._bot_open_id, self._bot_name)
+            else:
+                logger.warning(
+                    "获取机器人信息未返回 open_id（code=%s msg=%s），可在 .env 手动配置 FEISHU_BOT_OPEN_ID",
+                    payload.get("code"), payload.get("msg"),
+                )
+        except Exception as e:
+            logger.warning("获取机器人 open_id 失败：%s（可在 .env 配置 FEISHU_BOT_OPEN_ID 指定）", e)
+        finally:
+            self._bot_lock.release()
+
+    def _schedule_bot_open_id_refresh(self) -> None:
+        if self._bot_open_id or self._bot_refreshing:
+            return
+        self._bot_refreshing = True
+
+        def _run() -> None:
+            try:
+                self._fetch_bot_identity_sync()
+            finally:
+                self._bot_refreshing = False
+
+        threading.Thread(target=_run, name="bot-info-refresh", daemon=True).start()
+
+    def _is_bot_mentioned(self, msg: Any, text: str) -> bool:
+        """判断消息是否需要本机器人响应：私聊必响应；群聊必须明确 @ 了本机器人。"""
+        if getattr(msg, "chat_type", "") != "group":
+            return True
+        mentions = list(getattr(msg, "mentions", None) or [])
+        bot_oid = self._bot_open_id or self.s.feishu_bot_open_id.strip()
+        if bot_oid:
+            for m in mentions:
+                if isinstance(m, dict):
+                    oid = (m.get("id") or {}).get("open_id") or m.get("open_id") or ""
+                else:
+                    oid = getattr(getattr(m, "id", None), "open_id", "") or ""
+                if oid and oid == bot_oid:
+                    return True
+            return False
+
+        # 尚未拿到机器人 open_id（如未开启机器人信息接口权限且未手填 FEISHU_BOT_OPEN_ID）时的保守兜底：
+        # 宁可本次不插话也不误触发群聊，同时后台异步刷新机器人身份供后续消息使用
+        self._schedule_bot_open_id_refresh()
+        if self._bot_name and self._bot_name in text:
+            return True
+        logger.info("群消息未确认 @ 本机器人（open_id 未就绪），已忽略以免误触发；若误拦可配置 FEISHU_BOT_OPEN_ID")
+        return False
 
     # ---------------- 后台异步处理与消息推送 ----------------
 
@@ -194,23 +281,98 @@ class FeishuChannel:
             await self._send_text_async(chat_id, f"抱歉，系统繁忙（{type(e).__name__}），请稍后再试或联系人工客服。")
 
     async def _handle_approval_async(
-        self, thread_id: str, approved: bool, operator_id: str, comment: str, requester_chat_id: str
+        self, thread_id: str, approved: bool, operator_id: str, comment: str,
+        requester_chat_id: str, open_message_id: str = "",
     ) -> None:
-        result = await self.agent.submit_approval(
-            thread_id=thread_id, approved=approved, approver_id=operator_id, comment=comment
-        )
-        # 将处理结果通知到顾客会话（卡片 value 中已携带发起人所在会话 rc；不再从含 open_id 的 thread_id 反推）
-        target = requester_chat_id
-        tag = "主管已批准" if approved else "主管已驳回"
-        if result.status == "rejected_unauthorized":
-            msg = result.reply
-        elif result.status == "already_processed":
-            msg = f"【审批提醒】{result.reply}"
-        else:
-            msg = f"【审批结果】主管已处理您的申请（{tag}）：\n{result.reply}"
+        try:
+            result = await self.agent.submit_approval(
+                thread_id=thread_id, approved=approved, approver_id=operator_id, comment=comment
+            )
+            if result.status == "rejected_unauthorized":
+                # 越权点击不修改卡片按钮状态（留给真主管处理），也不向顾客群发内部权限报错
+                logger.warning("越权审批已被后台二次门禁拦截：operator=%s thread=%s", operator_id, thread_id)
+                return
 
-        if target:
-            await self._send_text_async(target, msg)
+            # 以数据库工单状态为权威依据渲染最终卡片（拒绝/批准/幂等归档），并移除按钮防继续点击
+            event_oid = next((str(e.get("order_id")) for e in reversed(result.events) if e.get("order_id")), "")
+            all_tks = self.agent.repo.list_tickets()
+            tks = [
+                t for t in all_tks
+                if t.idempotency_key.split(":", 1)[0] == thread_id and (not event_oid or t.order_id == event_oid)
+            ]
+            if not tks and event_oid:
+                tks = [t for t in all_tks if t.order_id == event_oid]
+            terminal_tks = [t for t in tks if t.status in ("COMPLETED", "AUTO_COMPLETED", "REJECTED")]
+            tk = (terminal_tks or tks)[0] if (terminal_tks or tks) else None
+            is_paid = (tk is not None and tk.status in ("COMPLETED", "AUTO_COMPLETED")) or (
+                tk is None and result.status == "completed" and approved
+            )
+            is_rejected = (tk is not None and tk.status == "REJECTED") or (tk is None and not is_paid and not approved)
+
+            order_id = tk.order_id if tk else next(
+                (str(e.get("order_id")) for e in result.events if e.get("order_id")), ""
+            )
+            amount = tk.quote_amount if tk else 0
+            item_title = ""
+            if order_id:
+                o = self.agent.repo.get_order(order_id)
+                item_title = o.item_title if o else ""
+            approver_shown = (tk.approver_id if tk and tk.approver_id else "") or operator_id
+            time_shown = (str(tk.updated_at)[:19] if tk and tk.updated_at else datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S"))
+            summary = (tk.result_message if tk and tk.result_message else "") or result.reply or ""
+
+            if open_message_id:
+                card = self._build_resolved_card(
+                    order_id=order_id, item_title=item_title, amount=amount,
+                    is_paid=is_paid, is_rejected=is_rejected,
+                    approver_id=approver_shown, handled_at=time_shown,
+                    summary=summary, thread_id=thread_id, duplicated=(result.status == "already_processed"),
+                )
+                await self._patch_card_async(open_message_id, card)
+
+            # 顾客群只推一次真实审批结果：重复点击（already_processed）不再向顾客群发「提醒」消息骚扰顾客
+            if requester_chat_id and result.status != "already_processed":
+                tag = "主管已批准并执行" if is_paid else ("主管已驳回" if is_rejected else "主管已处理")
+                msg = f"【审批结果】{tag}：\n{result.reply}"
+                await self._send_text_async(requester_chat_id, msg)
+        except Exception:
+            logger.exception("handle approval failed")
+
+    def _build_resolved_card(
+        self, order_id: str, item_title: str, amount: Any, is_paid: bool, is_rejected: bool,
+        approver_id: str, handled_at: str, summary: str, thread_id: str, duplicated: bool = False,
+    ) -> dict[str, Any]:
+        if is_paid and not is_rejected:
+            color, title = "green", f"✅ 退款已批准并执行 — 订单 {order_id}"
+        elif is_rejected:
+            color, title = "red", f"❌ 退款申请已驳回 — 订单 {order_id}"
+        else:
+            color, title = "grey", f"☑ 审批单已处理归档 — 订单 {order_id}"
+        note_text = "此审批单已办结并关闭操作按钮；重复点击不会重复退款。" if not duplicated else "该审批单此前已办结（本次为重复点击，已幂等忽略并关闭按钮）。"
+        brief = summary[:260] + ("…" if len(summary) > 260 else "")
+        return {
+            "config": {"wide_screen_mode": True, "enable_forward": False},
+            "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
+            "elements": [
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": (
+                            f"**订单编号**：{order_id}\n"
+                            f"**商品**：{item_title or '-'}\n"
+                            f"**退款金额**：{amount} 元\n"
+                            f"**审批主管**：`{approver_id}`\n"
+                            f"**处理时间**：{handled_at}\n"
+                            f"**处理结果**：{brief}\n"
+                            f"**会话编号**：`{thread_id}`"
+                        ),
+                    },
+                },
+                {"tag": "hr"},
+                {"tag": "note", "elements": [{"tag": "plain_text", "content": note_text}]},
+            ],
+        }
 
     def _build_approval_card(self, approval: dict[str, Any], requester_chat_id: str) -> dict[str, Any]:
         tid = approval.get("thread_id") or approval.get("session_id")
@@ -322,7 +484,32 @@ class FeishuChannel:
             return False
         return True
 
+    async def _patch_card_async(self, message_id: str, card: dict[str, Any]) -> bool:
+        return await asyncio.to_thread(self._patch_card_sync, message_id, card)
+
+    def _patch_card_sync(self, message_id: str, card: dict[str, Any]) -> bool:
+        req = (
+            PatchMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(PatchMessageRequestBody.builder().content(json.dumps(card, ensure_ascii=False)).build())
+            .build()
+        )
+        resp = self.api_client.im.v1.message.patch(req)
+        if not resp.success():
+            logger.warning("飞书更新审批卡片失败: code=%s msg=%s", resp.code, resp.msg)
+            return False
+        return True
+
+    def close(self) -> None:
+        """停止后台 asyncio Loop 线程（优雅停机时先停飞书渠道，再关闭 AgentService）。"""
+        if self._bg_loop.is_running():
+            self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
+        if self._bg_thread.is_alive() and threading.current_thread() is not self._bg_thread:
+            self._bg_thread.join(timeout=3.0)
+
     def start(self) -> None:
-        """阻塞运行飞书长连接客户端（先初始化好 Agent 再连接）。"""
-        logger.info("正在建立飞书 WebSocket 长连接...")
+        """阻塞运行飞书长连接客户端（先解析机器人 open_id，再连接 WebSocket）。"""
+        if not self._bot_open_id:
+            self._fetch_bot_identity_sync()
+        logger.info("正在建立飞书 WebSocket 长连接（机器人 open_id=%s）...", self._bot_open_id or "未知")
         self.ws_client.start()

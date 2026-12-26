@@ -4,17 +4,43 @@ services:
     image: refund-pilot:latest
     container_name: refund-pilot-web
     ports:
+      # 默认映射到宿主机所有网卡；若只想本机访问可改为 "127.0.0.1:7860:7860"
+      # 若将端口暴露到公网给面试官体验，请务必在 .env 配置 WEB_DEMO_TOKEN（并视需要限制安全组来源 IP）
       - "7860:7860"
-    # Compose 会自动读取当前目录 .env 做变量插值（不存在 .env 也不会报错）
+    # Compose 会自动读取当前目录 .env 做变量插值（不存在 .env 也不会报错）；
+    # 由于镜像构建上下文排除了 .env（防泄密），所有需要在容器内生效的变量都必须在此显式透传。
     environment:
       LLM_API_KEY: "${LLM_API_KEY:-}"
       LLM_BASE_URL: "${LLM_BASE_URL:-https://api.deepseek.com}"
       LLM_MODEL: "${LLM_MODEL:-deepseek-chat}"
+      LLM_TEMPERATURE: "${LLM_TEMPERATURE:-0.0}"
       FEISHU_APP_ID: "${FEISHU_APP_ID:-}"
       FEISHU_APP_SECRET: "${FEISHU_APP_SECRET:-}"
+      FEISHU_ADMIN_CHAT_ID: "${FEISHU_ADMIN_CHAT_ID:-}"
+      FEISHU_BOT_OPEN_ID: "${FEISHU_BOT_OPEN_ID:-}"
+      # Embedding 与 Rerank（不配 Key 时自动降级纯 BM25；缺了透传会导致容器内配置静默失效）
+      EMBEDDING_API_KEY: "${EMBEDDING_API_KEY:-}"
+      EMBEDDING_BASE_URL: "${EMBEDDING_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
+      EMBEDDING_MODEL: "${EMBEDDING_MODEL:-text-embedding-v4}"
+      RERANK_API_KEY: "${RERANK_API_KEY:-}"
+      RERANK_BASE_URL: "${RERANK_BASE_URL:-https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}"
+      RERANK_MODEL: "${RERANK_MODEL:-gte-rerank-v2}"
+      # 多维表格展示层镜像
+      STORAGE_BACKEND: "${STORAGE_BACKEND:-sqlite}"
+      FEISHU_BITABLE_APP_TOKEN: "${FEISHU_BITABLE_APP_TOKEN:-}"
+      FEISHU_TABLE_ORDERS: "${FEISHU_TABLE_ORDERS:-}"
+      FEISHU_TABLE_TICKETS: "${FEISHU_TABLE_TICKETS:-}"
+      # 风控阈值
+      AUTO_APPROVE_LIMIT: "${AUTO_APPROVE_LIMIT:-200.0}"
+      MAX_TOOL_STEPS: "${MAX_TOOL_STEPS:-12}"
+      TOOL_TIMEOUT_SECONDS: "${TOOL_TIMEOUT_SECONDS:-15.0}"
       # 未填入 LLM_API_KEY 时可设 REFUND_PILOT_MOCK_LLM=1 离线体验完整业务与审批闭环
       REFUND_PILOT_MOCK_LLM: "${REFUND_PILOT_MOCK_LLM:-0}"
       SUPERVISOR_OPEN_IDS: "${SUPERVISOR_OPEN_IDS:-boss_demo}"
+      # Web 演示台公网访问令牌与防刷限流
+      WEB_DEMO_TOKEN: "${WEB_DEMO_TOKEN:-}"
+      WEB_RATE_LIMIT_PER_MINUTE: "${WEB_RATE_LIMIT_PER_MINUTE:-20}"
+      WEB_ALLOW_BUILTIN_BOSS: "${WEB_ALLOW_BUILTIN_BOSS:-}"
     volumes:
       - refund_data:/app/data
     restart: unless-stopped

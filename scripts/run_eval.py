@@ -246,6 +246,7 @@ async def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="仅跑前 N 条用例（调试用）")
     parser.add_argument("--rag-only", action="store_true", help="只跑政策检索 RAG 消融评测")
     parser.add_argument("--min-pass-rate", type=float, default=None, help="CI 门禁阈值（Pass@1 低于该百分比时以非零退出码失败，如 100 或 85）")
+    parser.add_argument("--min-hit3", type=float, default=None, help="RAG 检索 Hit@3 门禁阈值（%，需配合 --rag-only；低于该值以退出码 2 失败，如 80）")
     args = parser.parse_args()
 
     out_dir = ROOT / "data" / "eval_results"
@@ -258,6 +259,11 @@ async def main() -> None:
         print(f"纯 BM25：Hit@1={r['bm25_hit1']}%  Hit@3={r['bm25_hit3']}%  MRR={r['bm25_mrr']}")
         print(f"混合检索：Hit@1={r['hybrid_hit1']}%  Hit@3={r['hybrid_hit3']}%  MRR={r['hybrid_mrr']}")
         (out_dir / "rag_latest.json").write_text(json.dumps(r, ensure_ascii=False, indent=2), encoding="utf-8")
+        if args.min_hit3 is not None:
+            active_hit3 = r["hybrid_hit3"] if r["vector_enabled"] else r["bm25_hit3"]
+            if active_hit3 < args.min_hit3:
+                print(f"\n[RAG 门禁未通过] 当前检索 Hit@3={active_hit3}% 低于阈值 {args.min_hit3}%，判定检索回归！")
+                sys.exit(2)
         return
 
     rep = await run_agent_cases(args.mock_llm, args.tag, args.limit)

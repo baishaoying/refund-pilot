@@ -26,11 +26,24 @@ pip install -e ".[dev]"
 # 0. 静态代码检查（CI 门禁，必须零告警）
 python -m ruff check src tests scripts
 
-# 1. 全部单元与集成测试（无需 Key，CI 要求 100% 通过）
-python -m pytest -v
+# 1. 全部单元与集成测试（无需 Key，CI 要求 100% 通过，总覆盖率不低于 68%）
+python -m pytest --cov=refund_pilot --cov-report=term-missing --cov-fail-under=68
 
 # 2. 离线评测回归门禁（验证业务状态机、审批与防资损逻辑）
 python scripts/run_eval.py --mock-llm --min-pass-rate 100
+
+# 3. 政策检索 Hit@3 门禁（纯 BM25 基线 87.5%，门禁阈值 80%）
+python scripts/run_eval.py --rag-only --min-hit3 80
+```
+
+## 依赖声明与 Docker 锁定文件
+
+- **唯一依赖声明源**是 `pyproject.toml`（不要新建 `requirements.txt`，避免双轨漂移和 Dependabot 重复 PR）。
+- Docker 镜像构建使用 `docker/constraints.lock`（Linux / Python 3.12 全量传递依赖精确版本）通过 `pip install -c` 约束安装，保证同一提交每次构建出的镜像依赖完全一致；单元测试会校验锁文件版本始终满足 `pyproject.toml` 区间。
+- 升级依赖后请重新生成锁文件（需本机装有 [uv](https://github.com/astral-sh/uv)）：
+
+```bash
+uv pip compile pyproject.toml --python-version 3.12 --python-platform linux --no-header --no-annotate -o docker/constraints.lock
 ```
 
 ## 提交 Pull Request 规范

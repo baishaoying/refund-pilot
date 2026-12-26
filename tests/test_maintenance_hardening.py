@@ -4,18 +4,23 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import tomllib
+from pathlib import Path
 
 import refund_pilot
 from refund_pilot.agent.service import AgentService
 from refund_pilot.rag.retriever import PolicyRetriever
 from refund_pilot.web.app import create_web_app
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def test_version_single_source(biz_env):
-    """pyproject / 包 __version__ / FastAPI 元数据三处版本必须一致。"""
+    """pyproject / 包 __version__ / FastAPI 元数据三处版本必须一致（直接读 pyproject，升版本无需改测试）。"""
     settings, _ = biz_env
+    pyproject_v = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     meta_v = importlib.metadata.version("refund-pilot")
-    assert refund_pilot.__version__ == meta_v == "0.3.1"
+    assert pyproject_v == refund_pilot.__version__ == meta_v
     app = create_web_app(settings=settings, use_mock_llm=True)
     assert app.version == meta_v
 

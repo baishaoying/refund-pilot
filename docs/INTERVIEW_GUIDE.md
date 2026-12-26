@@ -64,6 +64,8 @@
 - **参考答法**：最大的坑是 ACK 超时。读 `lark-oapi` 源码（`_handle_data_frame`）发现 SDK 是**先同步执行你的回调函数，`return` 之后才发 ACK 帧**。飞书要求 3 秒内响应，否则重推消息。在回调里同步等 LLM（5~10 秒）必超时重推。
   - 解法：维护独立守护线程跑 `asyncio` 事件循环，回调只做解析、`asyncio.run_coroutine_threadsafe` 投递任务并**立即返回**；卡片回调返回 `P2CardActionTriggerResponse` 弹 Toast，后台跑完再主动调 `im.message.create` 推送结果。接入层再加 `message_id` LRU 去重。另外必须选新版回调 `card.action.trigger` 才支持长连接。
   - 群聊串号问题：最初会话键只用 `chat_id`，群聊里 `chat_id` 是全群共享的，会导致多个群成员共用上下文和身份绑定。改成 `feishu_{chat_id}_{open_id}` 按「会话+发言人」双维度隔离，卡片按钮 `value` 里携带完整 `thread_id` 和原会话 `rc`，主管点卡片依然精确恢复到发起人的那条线程，结果推回正确的会话。
+  - 群聊 @ 误触发坑：最初判断“文本含 `@` 或 `mentions` 非空就响应”，结果群里**同事之间互相 @ 讨论订单**机器人也会插话烧 Token（因为飞书占位符 `@_user_1` 自带 `@`）。后来改成按机器人自身 `open_id` 精确比对 `mentions` 里的 `open_id`（启动时调 `/open-apis/bot/v3/info` 获取，支持 `FEISHU_BOT_OPEN_ID` 兜底），未确认是本机器人宁可不响应。
+  - 审批卡片体验：点击后不只是弹 toast，办结后用 `im.message.patch` 把原卡片回写成绿色“已执行”或红色“已驳回”并**移除按钮**，同时按回调 `event_id`/`token` 去重，重复点击（`already_processed`）和越权点击只回提示、**不再向顾客群发骚扰消息**。
 
 ### 8. 为什么工具层要用 MCP？直接 import Python 函数不是更快吗？MCP 延迟怎么优化的？
 - **参考答法**：直接 import 确实开销最小，用 MCP 是为了**解耦独立部署与协议标准化**：工具服务崩溃不影响 Agent 主进程上下文，业务团队可以用任意语言维护自己的 MCP Server，Schema 自描述可跨框架复用。
@@ -71,7 +73,7 @@
   - 优化方案：改成主进程启动时拉起**常驻 Streamable HTTP MCP 子进程**，所有工具调用通过本地回环 HTTP 复用连接。这里踩了几个工程坑：
     1. **`terminate_on_close` 的坑**：MCP Python 客户端默认每次调用完关闭会话时会发 HTTP **`DELETE`** 销毁 session，既多一次网络往返，在我的开发沙箱里还因为触发 HTTP DELETE 规则被安全策略拦截记录。设成 `terminate_on_close=False` 后请求链路更短、也不再触发沙箱告警。
     2. **系统代理坑**：`httpx` 默认 `trust_env=True` 会读系统代理环境变量。本机开着 Clash/VPN 时，`127.0.0.1` 请求也可能被送进代理导致连接失败。我给本机 MCP 配了 `trust_env=False` 的自定义 `httpx_client_factory`。
-    3. **子进程就绪与排障黑盒**：拉起子进程后不能立刻发 HTTP 请求（还没 listen 会 `ConnectError`），用同步 `socket.create_connection` 做就绪探测；同时把子进程 stdout/stderr 写到 `data/mcp_server.log` 而不是丢进 `DEVNULL` 黑洞，启动超时直接抛出日志尾部，一眼看到真实报错。
+    3. **子进程就绪与运行期自愈**：就绪探测不能只看 TCP 端口可连（端口刚进入监听 backlog 但协议未就绪时会有竞态），我用真实 MCP 握手（`initialize` + `tools/list` 拉取工具）确认可用；子进程 stdout/stderr 落盘 `data/mcp_server.log` 方便排障。运行期还有后台守护协程监控子进程退出，按指数退避（1s→2s→…上限 30s）自动拉起——因为 `MultiServerMCPClient` 是无状态的（每次工具调用新建会话），重启后复用同端口和同随机 Token，**LangGraph 图和挂起中的审批 interrupt 完全不用重建**。测试里我直接 kill 掉 MCP 子进程：健康检查立刻从 200 变 503，几秒后自动恢复，随后主管批准原来的挂起单依然成功打款。
     4. **配置一致性**：`.env` 里的 `sqlite_path`、阈值、`SUPERVISOR_OPEN_IDS` 主进程读了不代表子进程 `os.environ` 里有，必须显式塞进 `shared_env` 传给子进程，否则主进程判断 A 规则、子进程执行 B 规则。
   - 优化后实测：含首次冷连接平均 79.8ms，热调用平均 **37.7ms**，相比 stdio 基线提速约 **74 倍**。
 
@@ -122,7 +124,7 @@
 
 ### 16. 如果恶意用户反复点审批卡片、或者网络重试重复发同一个请求，会发生什么？
 - **参考答法**：我设计了多层幂等：
-  - 接入层：飞书 `message_id` LRU 缓存去重；按钮点击有卡片二次确认。
+  - 接入层：飞书 `message_id` 与卡片回调 `event_id`/`token` 做 LRU 去重；按钮有二次确认；办结后回写卡片并移除按钮；重复点击返回 `already_processed` 时不再向顾客群发重复提醒（“钱不多退”只是底线，**用户不被重复消息打扰**才是完整闭环）。
   - 服务层：`submit_approval` 在会话 `asyncio.Lock` 内先检查 Checkpointer 当前是否仍有挂起 `interrupt`——如果已经被处理过（没有挂起点了），直接返回 `already_processed`，**绝不发起 `resume`**。
   - 状态图层：节点内只处理没有 `ToolMessage` 配对的 `tool_call_id`。
   - 数据层：确定性 `ticket_id` + `idempotency_key` 唯一约束 + `UPDATE ... WHERE status != 'REFUNDED'`。评测集里有专门的 `SEC_005`（重复审批）和 `IDEMP_001`（幂等）用例，Web 工作台上也做了「重放点击」测试按钮可以现场点给面试官看。
@@ -151,7 +153,8 @@
     1. “审批人变量串单到自动单”、“被拒审批 UPDATE 0 行导致审计缺失”、“步数熔断跳过 tools 节点留下孤儿 `tool_call` 导致下轮 400”；
     2. “**把安全门禁全写在 LangGraph 节点里，结果绕过图直接调 MCP 工具传 `approver_id=system_auto` 就能把 901 元大额退掉，空身份还会跳过归属检查**——后来把白名单和身份非空校验下沉到了工具层和事务里，并加了图 Resume 白名单复核与 MCP 随机 Token 鉴权”；
     3. “**10 个新连接同时打开 WAL 库时偶发报 `SQLITE_READONLY`，连压 5 次能挂 2 次**，定位到是 WAL 恢复窗口期的只读映射，加了换全新连接退避重试后连续 30 轮压测 0 失败”；
-    4. 依赖工程坑：最新 `mcp 2.x` 移除 `RequestContext` 导致新装机崩溃，锁 `<2.0.0` 进 `pyproject.toml`。
+    4. 依赖工程坑：最新 `mcp 2.x` 移除 `RequestContext` 导致新装机崩溃，锁 `<2.0.0` 进 `pyproject.toml`；
+    5. 渠道与配置细节坑：“群聊里 @ 同事机器人也会插话”（误把占位符里的 `@` 当 @ 机器人）、“MCP 子进程都被 kill 了 `/api/health` 还返回 `ok: true`（只检查了 `graph is not None`）”、“Docker Compose 漏传 `EMBEDDING_*` 变量导致配了 Key 也静默退化成纯 BM25”、“注释写异步投影但 `async def` 节点里直接同步调多维表格 HTTP，远端一卡全事件循环都卡”。这些都是我逐行审查代码 + 写故障注入复现脚本抓出来并补测试修掉的。
   - **能指出并修好 AI 代码和依赖工程里的坑，比声称全部手写更让面试官信任你。**
 
 ### 21. 如果攻击者不走你的对话和 LangGraph，直接调 MCP 打款接口或伪造 `Command(resume)` 呢？（纵深防御王炸题）
@@ -184,6 +187,7 @@
   1. **传递依赖版本漂移崩溃**：`pyproject.toml` 原来写的是宽泛的 `fastmcp>=2.3.0`、`langchain-mcp-adapters>=0.1.0`。新环境 pip 解析到了最新的 `mcp 2.4.x` 和 `fastmcp 4.x`，而 **`mcp 2.x` 删除了 `mcp.shared.context.RequestContext`**，导致旧版 `langchain-mcp-adapters` 导入直接 `ImportError`，整条 MCP 链路启动即崩。修复：在干净环境实测验证可用组合（`mcp 1.30.0` + `fastmcp 3.4.17` + `langchain-mcp-adapters 0.3.2`），在 `pyproject.toml` 锁主版本区间 `mcp>=1.12.0,<2.0.0`、`fastmcp>=3.0.0,<4.0.0`。
   2. **非源码安装找不到政策文件**：政策手册原来放在仓库根目录 `config/after_sales_policy.md`，打包进 wheel 的只有 `src/refund_pilot/` 下的 Python 包和 `web/static/index.html`。装到 `site-packages` 后在别的目录运行，默认路径算出来根本不存在 `config/`。修复：在 `config.py` 加路径回退（优先找仓库 `config/`，找不到就用包内 `policy_data/after_sales_policy.md`），并在 `pyproject.toml` 用 hatchling 的 **`force-include`** 在构建 wheel 时自动把唯一的 `config/after_sales_policy.md` 打进 `policy_data`——保持政策文件只有一份源文件，改政策不会出现两份不同步。
   3. **Docker 构建顺序连带坑**：加了 `force-include` 后本地真实 `docker build` 立刻报错——因为 `Dockerfile` 里为了缓存 pip 层是先 `COPY pyproject.toml src` 然后 `RUN pip install .`，最后才 `COPY config`，构建 wheel 那一刻 `config/` 还没拷进构建上下文！把 `COPY config ./config` 挪到 `pip install .` **之前**后构建通过，还在容器里实测了裸环境变量和 CI Mock 两种模式的健康检查、流式退款审批和容器内 RAG 评测。
+  4. **依赖双轨与镜像构建不可复现**：仓库里同时存在 `pyproject.toml` 和 `requirements.txt`，后者自称“精确锁定”却混着 `>=` 区间，而且 CI/Docker 都不用 `requirements.txt`，Dependabot 还会对两套文件分别提 PR；Docker 里 `pip install .` 每次拉到的传递依赖版本也不一样。维护时直接删掉 `requirements.txt`，**只在 `pyproject.toml` 声明版本区间**，再用 `uv pip compile --python-platform linux --python-version 3.12` 生成全量传递依赖锁 `docker/constraints.lock` 给 Docker `pip install -c` 约束安装，并写了 pytest 用例强校验锁文件里的每个版本都满足 `pyproject.toml` 区间——既保证镜像可复现，又不会产生双轨漂移。
 
 ### 25. 演示环境允许发“绑定 U001”切换身份，生产上这算不算越权后门？你怎么解释？
 - **参考答法**：主动承认这个边界差异比硬拗更显专业：

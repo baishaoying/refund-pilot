@@ -16,12 +16,13 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from refund_pilot import __version__
 from refund_pilot.agent.service import AgentService
 from refund_pilot.config import Settings, get_settings
+from refund_pilot.web.security import WebSecurityMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -54,9 +55,12 @@ def create_web_app(
     service: AgentService | None = None,
 ) -> FastAPI:
     s = settings or get_settings()
-    # Web 演示环境默认确保本地模拟主管 boss_demo 在白名单中，方便开箱演示
-    merged_sup = set(s.supervisor_id_set) | {"boss_demo", "boss_001"}
-    s.supervisor_open_ids = ",".join(sorted(merged_sup))
+    # 本地零配置演示默认附带 boss_demo/boss_001；设置 WEB_DEMO_TOKEN 进入公网演示模式后默认不注入模拟主管，
+    # 避免知道默认账号名的人绕过真实主管白名单（显式设 WEB_ALLOW_BUILTIN_BOSS=true 可重新开启）。
+    allow_builtin_boss = s.web_allow_builtin_boss if s.web_allow_builtin_boss is not None else not bool(s.web_demo_token.strip())
+    if allow_builtin_boss:
+        merged_sup = set(s.supervisor_id_set) | {"boss_demo", "boss_001"}
+        s.supervisor_open_ids = ",".join(sorted(merged_sup))
 
     svc = service or AgentService(settings=s, use_mock_llm=use_mock_llm)
     external_svc = service is not None
@@ -74,6 +78,11 @@ def create_web_app(
         description="人机协同售后审批数字员工演示台：LangGraph HITL + FastMCP + RBAC 幂等防重",
         version=__version__,
         lifespan=lifespan,
+    )
+    app.add_middleware(
+        WebSecurityMiddleware,
+        token=s.web_demo_token,
+        chat_rate_limit=s.web_rate_limit_per_minute,
     )
     app.state.svc = svc
 
@@ -104,8 +113,14 @@ def create_web_app(
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
 
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
-        return {"ok": svc.graph is not None, "mock_llm": svc.use_mock_llm}
+    async def health() -> JSONResponse:
+        """健康检查同时探测 MCP 工具子进程真实存活与端口连通性，异常时返回 503 触发容器健康告警。"""
+        mcp_alive = await svc.is_mcp_alive()
+        ok = svc.graph is not None and mcp_alive
+        return JSONResponse(
+            {"ok": ok, "mock_llm": svc.use_mock_llm, "mcp_alive": mcp_alive},
+            status_code=200 if ok else 503,
+        )
 
     @app.get("/api/bootstrap")
     async def bootstrap() -> dict[str, Any]:
@@ -114,6 +129,7 @@ def create_web_app(
         return {
             "ok": True,
             "mock_llm": svc.use_mock_llm,
+            "web_auth_required": bool(s.web_demo_token.strip()),
             "model_label": "离线演示模型（Mock）" if svc.use_mock_llm else f"真实大模型 {s.llm_model}",
             "auto_approve_limit": s.auto_approve_limit,
             "max_tool_steps": s.max_tool_steps,

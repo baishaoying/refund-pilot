@@ -24,13 +24,20 @@ async def _serve(mock_llm: bool) -> None:
     print("提示：顾客首次对话可发送「绑定 U001」绑定演示顾客身份（未绑定账号无法退款）。")
     print("=" * 64)
 
-    async with AgentService(settings=settings, use_mock_llm=mock_llm) as svc:
-        channel = FeishuChannel(settings, svc)
-        # lark ws 客户端内部绑定模块级独立 loop，放在专属守护线程运行，与主 loop 互不干扰
+    svc = AgentService(settings=settings, use_mock_llm=mock_llm)
+    await svc.start()
+    channel = FeishuChannel(settings, svc)
+    try:
+        # lark ws 客户端内部绑定模块级独立 loop，放在专属守护线程运行，与主 loop 互不干扰；
+        # Agent 业务调用统一在 channel 专属的后台 loop 中执行（单一 loop，避免跨 loop 锁竞争）。
         t = threading.Thread(target=channel.start, name="feishu-ws", daemon=True)
         t.start()
         while True:
             await asyncio.sleep(3600)
+    finally:
+        # 先停飞书后台业务 loop，再关闭 MCP 与 Checkpointer，确保停机顺序干净
+        channel.close()
+        await svc.close()
 
 
 def main() -> None:

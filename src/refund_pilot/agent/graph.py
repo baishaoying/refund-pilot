@@ -390,15 +390,11 @@ def build_agent_graph(
                 "error_code": result_payload.get("error_code", ""),
             })
 
-        # 4. 若有多维表格配置，异步镜像同步展示后台（失败不影响主流程）
+        # 4. 若有多维表格配置，投递非阻塞后台镜像任务（线程池执行 HTTP，绝不卡事件循环；失败不影响主流程）
         if bitable_mirror is not None and bitable_mirror.enabled and mutated_order_ids:
-            for oid in mutated_order_ids:
-                o = repo.get_order(oid)
-                if o:
-                    bitable_mirror.sync_order(o)
-            for tk in repo.list_tickets():
-                if tk.order_id in mutated_order_ids:
-                    bitable_mirror.sync_ticket(tk)
+            orders_snap = [o for oid in sorted(mutated_order_ids) if (o := repo.get_order(oid)) is not None]
+            tickets_snap = [tk for tk in repo.list_tickets() if tk.order_id in mutated_order_ids]
+            bitable_mirror.schedule_sync(orders_snap, tickets_snap)
 
         next_steps = int(state.get("tool_step_count", 0)) + len(pending)
         final_response = state.get("final_response", "")

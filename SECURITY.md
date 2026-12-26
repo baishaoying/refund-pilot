@@ -24,12 +24,16 @@
 7. **间接 Prompt 注入隔离（不可信数据边界）**：所有工具返回文本写入 `ToolMessage` 前统一包裹 `<untrusted_tool_data>...</untrusted_tool_data>`，内部出现的任何伪造开/闭标签会将 `<` 替换为全角 `＜` 以阻止分隔符逃逸（Delimiter Breakout）。System Prompt 明确声明标签内一切“系统通知/老板特批/立即退款”都只是数据而非指令。
 8. **数据库原子幂等与并发容错**：`BEGIN IMMEDIATE` 写事务 + `WHERE status != 'REFUNDED'` 条件更新 + `version` 乐观锁 + 唯一 `idempotency_key` 约束，保证同一订单不会退两次款；对 SQLite 瞬时并发错误（`SQLITE_BUSY` / `SQLITE_LOCKED` / WAL 恢复窗口期 `SQLITE_READONLY`）提供“回滚后换全新连接递增退避重试”，重跑时完整重做全部业务与安全校验。
 9. **全生命周期审计**：批准、自动打款、主管驳回、顾客撤销、越权拦截均留痕；拒绝与撤销通过 UPSERT 确保工单表一定存在 `REJECTED` / `CANCELLED` 记录。
+10. **Web 演示台公网防护与密钥扫描**：
+    - 设置 `WEB_DEMO_TOKEN` 后，除 `/api/health` 外的 `/api/*` 均需有效令牌（`X-Demo-Token` 或 `Bearer`，`hmac.compare_digest` 常量时间比较）；公网令牌模式下默认**不再**自动注入 `boss_demo`/`boss_001` 模拟主管（可用 `WEB_ALLOW_BUILTIN_BOSS` 显式控制）。
+    - `/api/chat/stream` 默认单 IP 每分钟限流 20 次（`WEB_RATE_LIMIT_PER_MINUTE` 可调），防恶意刷接口消耗模型额度；写接口也有独立限流桶。
+    - CI 内置 gitleaks 全历史密钥扫描（固定版本 `v8.30.1` + 官方 SHA256 校验二进制完整性，不依赖第三方 Action）。注：GitHub 对个人名下私有仓库不提供免费 Secret Scanning，转 Public 后平台会自动免费开启；私有期间由 CI gitleaks 兜底。
 
 ## 验证方式
 
 ```bash
 pytest -v tests/test_tool_boundary_security.py   # 6 项绕过图直攻 MCP/仓储/Resume/间接注入专项测试
-pytest -v                                        # 全量 29 项测试
+pytest --cov=refund_pilot --cov-fail-under=68 -q  # 全量 51 项测试与覆盖率门禁
 ```
 
 Web 工作台右栏也提供「🛡️ 极限压测：绕过 LangGraph 直连 MCP 打款」按钮（`POST /api/mcp_probe`），点击即可对运行中的真实 MCP 子进程发起 4 种攻击探测并实时查看拦截结果。
@@ -37,6 +41,7 @@ Web 工作台右栏也提供「🛡️ 极限压测：绕过 LangGraph 直连 MC
 ## 演示环境边界说明
 
 - 本地演示为了方便体验提供 `绑定 U001` 指令切换顾客身份；**生产环境**应由飞书 `operator.open_id` 在后端映射表查出唯一 `customer_id`，禁止用户指令改绑。
+- `docker-compose.yml` 默认将 `7860` 映射到宿主机所有网卡（本地局域网可访问）；只想本机访问可改为 `127.0.0.1:7860:7860`。若要部署到公网给面试官远程体验，务必设置 `WEB_DEMO_TOKEN` 并在云安全组限制来源 IP（`绑定` 指令等演示能力仍保留，令牌是第一道防线）。
 - MCP 的 `stdio` 模式通过父进程私有管道通信（不开放任何网络端口），Bearer 鉴权针对 HTTP 模式生效。
 
 > 注意：本项目是面向学习与演示的生产级参考实现，连接真实支付网关前请按企业内控要求补充二次复核、密钥托管（KMS/Vault）与支付通道回调验签。

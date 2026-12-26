@@ -11,6 +11,26 @@ permissions:
   contents: read
 
 jobs:
+  secret-scan:
+    name: Secret leak scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # 固定 gitleaks 版本并校验官方 SHA256，避免第三方 Action 供应链风险与许可证要求
+      - name: Install pinned gitleaks binary with SHA256 verification
+        run: |
+          curl -fsSL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+
+      - name: Scan full git history for leaked secrets
+        run: ./gitleaks git --redact --no-banner --exit-code 1 .
+
   test:
     name: Pytest & Eval Gate (Py ${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -18,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -37,20 +57,21 @@ jobs:
       - name: Run ruff static lint
         run: python -m ruff check src tests scripts
 
-      - name: Run unit & integration tests (no API key needed)
-        run: python -m pytest -v
+      - name: Run unit & integration tests with coverage (no API key needed)
+        # 注：MCP Server 在独立子进程运行，其覆盖率不计入父进程报告，故总覆盖率门槛设为 68%（实测约 71%）
+        run: python -m pytest --cov=refund_pilot --cov-report=term-missing --cov-fail-under=68
 
       - name: Run offline evaluation pipeline (CI regression gate)
         run: python scripts/run_eval.py --mock-llm --tag ci_smoke --min-pass-rate 100
 
-      - name: Run policy retrieval benchmark
-        run: python scripts/run_eval.py --rag-only
+      - name: Run policy retrieval benchmark with Hit@3 gate
+        run: python scripts/run_eval.py --rag-only --min-hit3 80
 
   docker-build:
     name: Docker image build check
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: test
+    needs: [test, secret-scan]
     permissions:
       contents: read
       actions: write # 供 buildx 读写 GitHub Actions 构建层缓存

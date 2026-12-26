@@ -16,6 +16,7 @@
   - **MCP 随机令牌鉴权 + 防间接注入**：MCP 子进程启用一次性 Bearer Token（无 Token 返回 401）；工具返回统一包裹不可信标签并中和闭合标签逃逸。
 - **幂等防重与全周期审计**：确定性工单号（`uuid5`）+ 唯一幂等键 + `BEGIN IMMEDIATE` 事务条件更新 + 乐观锁；批准、拒绝、撤销全部落库留痕。
 - **MCP 性能优化与政策 RAG**：stdio 每次冷启动改为常驻 Streamable HTTP 子进程，单次调用均值 **2783.7ms → 37.7ms（约 74×）**；政策按条款结构化切分，支持 BM25 + 向量 RRF 融合与条款编号溯源。
+- **高可用与渠道体验**：MCP 子进程崩溃自动退避重启（同端口同令牌，挂起审批无需重建即可继续打款），健康检查如实返回 503；飞书审批卡片办结自动回写状态并关闭按钮、重复点击不骚扰顾客，群聊按 open_id 精确识别 @机器人。
 
 ## 📸 运行效果
 
@@ -62,6 +63,8 @@ docker compose up --build -d
 # 访问 http://localhost:7860 （数据持久化在命名卷 refund_data）
 ```
 
+若要部署到公网给面试官远程体验，在 `.env` 设置 `WEB_DEMO_TOKEN=<随机令牌>` 即可开启 API 令牌鉴权（分享 `http://地址:7860/?token=你的令牌` 自动带入），并自动关闭 `boss_demo` 模拟主管、开启单 IP 聊天限流。
+
 ### 3. 命令行与飞书
 
 ```bash
@@ -79,17 +82,17 @@ refund-pilot-feishu
 
 ```bash
 ruff check src tests scripts                             # 静态代码检查（CI 门禁）
-pytest -v                                              # 33 项测试（无需 API Key）
+pytest --cov=refund_pilot --cov-fail-under=68 -q          # 51 项测试与覆盖率门禁（无需 API Key）
 python scripts/run_eval.py --mock-llm --min-pass-rate 100  # 24 条离线评测门禁
-python scripts/run_eval.py --rag-only                  # 32 题 RAG 检索基线
+python scripts/run_eval.py --rag-only --min-hit3 80       # 32 题 RAG 检索与 Hit@3 门禁
 python scripts/run_eval.py --tag baseline              # 真实模型评测（需配置 LLM_API_KEY）
 ```
 
-GitHub Actions 每次 push 自动运行 Python 3.11 / 3.13 测试、离线评测门禁及 Docker 构建冒烟测试。
+GitHub Actions 每次 push 自动运行 gitleaks 密钥扫描、Python 3.11 / 3.12 / 3.13 测试与覆盖率门禁、离线评测与 RAG 门禁，以及 Docker 可复现构建冒烟测试。
 
 | 指标 | 实测结果 |
 |---|---|
-| 自动化测试 / 并发防重 | **pytest 33/33 通过 + ruff 零告警**；10 并发退款仅 1 笔成功、9 笔幂等拦截 |
+| 自动化测试 / 并发防重 | **pytest 51/51 通过 + ruff 零告警 + 覆盖率约 72%**；10 并发退款仅 1 笔成功、9 笔幂等拦截 |
 | 绕过图直连 MCP 攻击 | 无 Token 401；伪造/缺失审批人、空身份退单全部拦截，实退 ¥0 |
 | MCP 单次调用延迟 | stdio **2783.7ms** → 常驻 HTTP 热调用 **37.7ms** |
 | 政策 RAG（纯 BM25） | 32 题：Hit@1 **75.0%**、Hit@3 **87.5%**、MRR **0.75** |

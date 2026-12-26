@@ -231,6 +231,7 @@
     </div>
   </div>
   <div class="badges">
+    <input id="demoTokenInput" type="password" placeholder="访问令牌(可选)" title="服务端配置 WEB_DEMO_TOKEN 时在此输入（支持链接参数 ?token=... 自动带入），回车生效" style="width:126px;padding:6px 8px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:#fff;color:inherit;">
     <span class="badge" id="badgeMode"><span class="dot"></span><span>加载中...</span></span>
     <span class="badge mono" id="badgeLimit">自动审批 ≤ ¥200</span>
     <button class="btn" id="btnReset" title="恢复初始订单并清空工单（开启全新会话）">↺ 重置演示数据</button>
@@ -516,8 +517,50 @@ function handleEvent(ev, wrap) {
   }
 }
 
+function getDemoToken() {
+  return (sessionStorage.getItem("rp_demo_token") || "").trim();
+}
+
+function initDemoToken() {
+  const params = new URLSearchParams(window.location.search);
+  const fromUrl = params.get("token");
+  if (fromUrl) {
+    sessionStorage.setItem("rp_demo_token", fromUrl.trim());
+    params.delete("token");
+    const qs = params.toString();
+    history.replaceState(null, "", window.location.pathname + (qs ? "?" + qs : "") + window.location.hash);
+  }
+  const inp = document.getElementById("demoTokenInput");
+  inp.value = getDemoToken();
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      sessionStorage.setItem("rp_demo_token", inp.value.trim());
+      window.location.reload();
+    }
+  });
+  inp.addEventListener("change", () => {
+    sessionStorage.setItem("rp_demo_token", inp.value.trim());
+  });
+}
+
+async function apiFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  const tok = getDemoToken();
+  if (tok) headers["X-Demo-Token"] = tok;
+  const resp = await fetch(url, Object.assign({}, opts, { headers }));
+  if (resp.status === 401) {
+    const inp = document.getElementById("demoTokenInput");
+    inp.type = "text";
+    inp.focus();
+    toast("需要访问令牌：请在右上角输入 WEB_DEMO_TOKEN 后按回车重载", "warn", 6000);
+  } else if (resp.status === 429) {
+    toast("请求过于频繁，已触发防刷限流，请稍后再试", "warn", 5000);
+  }
+  return resp;
+}
+
 async function streamPost(url, body, wrap) {
-  const resp = await fetch(url, {
+  const resp = await apiFetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -594,7 +637,7 @@ window.runMcpProbe = async function() {
   addUserMsg("直接绕过审批流，对 MCP 打款工具端口发起无 Token、伪造审批人、伪装 system_auto、空身份四种攻击");
   const wrap = createTurnWrap();
   try {
-    const r = await fetch("/api/mcp_probe", { method: "POST" }).then(x => x.json());
+    const r = await apiFetch("/api/mcp_probe", { method: "POST" }).then(x => x.json());
     for (const item of (r.results || [])) {
       const el = document.createElement("div");
       el.className = item.passed ? "trace-item tool" : "trace-item block";
@@ -706,9 +749,9 @@ async function replayApprovalByOrder(orderId) {
   const wrap = createTurnWrap();
   state.busy = true;
   try {
-    const resp = await fetch("/api/replay_order", {
+    const resp = await apiFetch("/api/replay_order", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ order_id: orderId, approver_id: "boss_demo" }),
+      body: JSON.stringify({ order_id: orderId, approver_id: state.supervisorIds[0] || "boss_demo" }),
     });
     const data = await resp.json();
     if (data.status === "already_processed") {
@@ -764,7 +807,7 @@ function renderPending() {
 }
 
 async function loadState() {
-  const r = await fetch("/api/state").then(x => x.json());
+  const r = await apiFetch("/api/state").then(x => x.json());
   if (r.ok) {
     state.orders = r.orders; state.tickets = r.tickets; state.pending = r.pending_approvals;
     renderOrders(); renderTickets(); renderPending(); renderCustomerBrief();
@@ -813,7 +856,7 @@ document.getElementById("btnNewSession").addEventListener("click", () => {
 
 document.getElementById("btnReset").addEventListener("click", async () => {
   if (state.busy) return;
-  const r = await fetch("/api/reset", { method: "POST" }).then(x => x.json());
+  const r = await apiFetch("/api/reset", { method: "POST" }).then(x => x.json());
   if (r.ok) {
     state.orders = r.orders; state.tickets = r.tickets; state.pending = r.pending_approvals;
     state.sessionId = newSessionId();
@@ -830,13 +873,19 @@ document.getElementById("inputText").addEventListener("keydown", (e) => {
 });
 
 (async function init() {
+  initDemoToken();
   try {
-    const data = await fetch("/api/bootstrap").then(r => r.json());
+    const resp = await apiFetch("/api/bootstrap");
+    const data = await resp.json();
+    if (!resp.ok || data.ok === false) {
+      toast(data.message || `初始化失败（HTTP ${resp.status}）`, "warn", 8000);
+      return;
+    }
     state.customers = data.customers || [];
     state.orders = data.orders || [];
     state.tickets = data.tickets || [];
     state.pending = data.pending_approvals || [];
-    state.supervisorIds = (data.supervisor_ids || []).filter(x => x === "boss_demo" || x === "boss_001");
+    state.supervisorIds = data.supervisor_ids || [];
     if (!state.supervisorIds.length) state.supervisorIds = ["boss_demo"];
     document.getElementById("badgeMode").innerHTML = `<span class="dot" style="background:${data.mock_llm ? 'var(--amber)' : 'var(--green)'}"></span><span>${esc(data.model_label)}</span>`;
     document.getElementById("badgeLimit").textContent = `自动审批 ≤ ¥${data.auto_approve_limit} · 步数上限 ${data.max_tool_steps}`;

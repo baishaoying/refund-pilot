@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from contextlib import suppress
 from typing import Any
 
 import lark_oapi as lark
@@ -39,11 +41,13 @@ class BitableMirror:
         )
         self.client: lark.Client | None = None
         self._record_cache: dict[str, str] = {}
+        self._pending: set[asyncio.Task] = set()
         if self.enabled:
             self.client = (
                 lark.Client.builder()
                 .app_id(settings.feishu_app_id)
                 .app_secret(settings.feishu_app_secret)
+                .timeout(10.0)
                 .build()
             )
         elif settings.storage_backend == "bitable":
@@ -153,3 +157,44 @@ class BitableMirror:
             "处理结果": t.result_message,
         }
         return self._upsert_record(self.s.feishu_table_tickets, "工单号", t.ticket_id, fields)
+
+    # ---------------- 非阻塞后台投影（CQRS 展示层异步同步） ----------------
+
+    def schedule_sync(self, orders: list[Order], tickets: list[Ticket]) -> None:
+        """投递后台异步同步任务并立即返回，绝不阻塞 LangGraph 的 async 事件循环。
+
+        内部通过 asyncio.to_thread 将同步 lark SDK HTTP 请求放到线程池执行，并设整体超时兜底。
+        """
+        if not self.enabled or (not orders and not tickets):
+            return
+        task = asyncio.create_task(self._run_batch(list(orders), list(tickets)))
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def _run_batch(self, orders: list[Order], tickets: list[Ticket]) -> None:
+        coros = [asyncio.to_thread(self._safe_call, self.sync_order, o) for o in orders]
+        coros += [asyncio.to_thread(self._safe_call, self.sync_ticket, t) for t in tickets]
+        try:
+            results = await asyncio.wait_for(asyncio.gather(*coros, return_exceptions=True), timeout=30.0)
+            failed = sum(1 for r in results if r is not True)
+            if failed:
+                logger.warning("Bitable 后台投影：%d/%d 条记录未同步成功（不影响核心资金流程）", failed, len(results))
+        except TimeoutError:
+            logger.warning("Bitable 后台投影超过 30s 未全部完成，已停止等待（核心流程不受影响）")
+        except Exception as e:
+            logger.warning("Bitable 后台投影异常（已忽略）：%s", e)
+
+    @staticmethod
+    def _safe_call(fn, item) -> bool:
+        try:
+            return bool(fn(item))
+        except Exception as e:  # 双保险：任何同步异常都不向事件循环扩散
+            logger.warning("Bitable 同步单项异常：%s", e)
+            return False
+
+    async def drain(self, timeout: float = 3.0) -> None:
+        """优雅停机前短暂等待未完成的后台投影收尾（最多等待 timeout 秒）。"""
+        if not self._pending:
+            return
+        with suppress(Exception):
+            await asyncio.wait_for(asyncio.gather(*list(self._pending), return_exceptions=True), timeout=timeout)

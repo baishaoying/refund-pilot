@@ -95,6 +95,10 @@ class AgentService:
         self._mcp_proc: subprocess.Popen | None = None
         self._mcp_log_fh: Any = None
         self._mcp_log_file = os.path.join(os.path.dirname(self.s.sqlite_path), "mcp_server.log")
+        self._mcp_shared_env: dict[str, str] = {}
+        self._mcp_supervisor_task: asyncio.Task | None = None
+        self._closing = False
+        self._mcp_restart_count = 0
         self._checkpointer_cm: Any = None
         self.checkpointer: AsyncSqliteSaver | None = None
         self.graph: Any = None
@@ -120,7 +124,113 @@ class AgentService:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
 
+    def _ensure_mcp_log_handle(self) -> None:
+        if self._mcp_log_fh is None or getattr(self._mcp_log_fh, "closed", True):
+            # 句柄需跨子进程整个生命周期持有，统一在 close() 中释放
+            self._mcp_log_fh = open(self._mcp_log_file, "a", encoding="utf-8")  # noqa: SIM115
+
+    def _spawn_mcp_subprocess(self) -> None:
+        """拉起 HTTP 模式 MCP 子进程（启动与崩溃自愈共用同一端口与随机令牌）。"""
+        self._ensure_mcp_log_handle()
+        env = dict(os.environ, **self._mcp_shared_env)
+        self._mcp_proc = subprocess.Popen(
+            [
+                sys.executable, "-m", "refund_pilot.mcp_server.server",
+                "--transport", "http", "--host", "127.0.0.1", "--port", str(self.mcp_port),
+            ],
+            cwd=str(ROOT_DIR),
+            env=env,
+            stdout=self._mcp_log_fh,
+            stderr=self._mcp_log_fh,
+        )
+
+    def _http_conn_cfg(self) -> dict[str, Any]:
+        return {
+            "refund": {
+                "transport": "http",
+                "url": f"http://127.0.0.1:{self.mcp_port}/mcp",
+                "headers": {"Authorization": f"Bearer {self._mcp_auth_token}"},
+                "httpx_client_factory": _loopback_httpx_client_factory,
+                "terminate_on_close": False,
+            }
+        }
+
+    async def _wait_mcp_ready(self, attempts: int = 20) -> bool:
+        """通过真实 MCP 握手（initialize + tools/list）确认子进程协议就绪，而非只看 TCP 端口可连。
+
+        避免子进程端口刚进入监听 backlog 但 FastMCP 尚未就绪时被误判健康的就绪竞态。
+        """
+        client = MultiServerMCPClient(self._http_conn_cfg())
+        for _ in range(attempts):
+            if self._mcp_proc is None or self._mcp_proc.poll() is not None:
+                return False
+            try:
+                tools = await asyncio.wait_for(client.get_tools(), timeout=2.5)
+                if tools:
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+        return False
+
+    async def is_mcp_alive(self) -> bool:
+        """检查 MCP 工具服务真实可用性：HTTP 模式要求子进程存活且端口可连接（供 /api/health 与容器探针使用）。"""
+        if self.graph is None:
+            return False
+        if self.mcp_transport != "http":
+            return True
+        proc = self._mcp_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.mcp_port), timeout=0.8)
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+            return True
+        except (OSError, TimeoutError):
+            return False
+
+    async def _mcp_supervise_loop(self) -> None:
+        """后台守护 MCP 子进程：异常退出时指数退避自动拉起（1s→2s→4s…上限 30s，稳定 60s 后重置退避）。
+
+        由于 MultiServerMCPClient 为无状态连接（每次工具调用新建会话），重启后保持同端口与同随机令牌，
+        已构建的 LangGraph、Checkpointer 以及挂起中的审批 interrupt 均无需重建，自动恢复可用。
+        """
+        backoff = 1.0
+        last_healthy = time.monotonic()
+        while not self._closing:
+            await asyncio.sleep(1.0)
+            if self._closing or self.mcp_transport != "http":
+                continue
+            proc = self._mcp_proc
+            if proc is not None and proc.poll() is None:
+                if time.monotonic() - last_healthy > 60.0:
+                    backoff = 1.0
+                continue
+            code = proc.poll() if proc is not None else None
+            logger.warning("检测到 MCP 工具子进程退出（exit=%s），%.1fs 后自动重启...", code, backoff)
+            self._log_event({"type": "mcp_process_exited", "timestamp": self._ts(), "exit_code": code})
+            await asyncio.sleep(backoff)
+            if self._closing:
+                break
+            backoff = min(backoff * 2, 30.0)
+            try:
+                self._spawn_mcp_subprocess()
+                self._mcp_restart_count += 1
+                if not await self._wait_mcp_ready():
+                    raise RuntimeError(f"重启后 MCP 握手未就绪：{self._read_mcp_log_tail(8)}")
+                last_healthy = time.monotonic()
+                logger.info("MCP 工具子进程自动重启成功（pid=%s，第 %d 次重启），挂起审批状态不受影响", self._mcp_proc.pid, self._mcp_restart_count)
+                self._log_event({
+                    "type": "mcp_process_restarted", "timestamp": self._ts(),
+                    "pid": self._mcp_proc.pid, "restart_count": self._mcp_restart_count,
+                })
+            except Exception as e:
+                logger.error("MCP 工具子进程自动重启失败（将继续退避重试）：%s", e)
+
     async def start(self) -> None:
+        self._closing = False
         if self.graph is not None:
             return
 
@@ -148,31 +258,10 @@ class AgentService:
             "EMBEDDING_MODEL": self.s.embedding_model,
             "RERANK_API_KEY": self.s.rerank_api_key,
         }
+        self._mcp_shared_env = shared_env
         if self.mcp_transport == "http":
-            env = dict(os.environ, **shared_env)
-            # 句柄需跨子进程整个生命周期持有，统一在 close() 中释放
-            self._mcp_log_fh = open(self._mcp_log_file, "a", encoding="utf-8")  # noqa: SIM115
-            self._mcp_proc = subprocess.Popen(
-                [
-                    sys.executable, "-m", "refund_pilot.mcp_server.server",
-                    "--transport", "http", "--host", "127.0.0.1", "--port", str(self.mcp_port),
-                ],
-                cwd=str(ROOT_DIR),
-                env=env,
-                stdout=self._mcp_log_fh,
-                stderr=self._mcp_log_fh,
-            )
-            # 先用同步阻塞 socket 探测端口就绪：避免在子进程尚未监听时发起异步 TCP 连接产生 ConnectError 噪音
-            port_ready = False
-            for _ in range(60):
-                if self._mcp_proc.poll() is not None:
-                    break
-                try:
-                    with socket.create_connection(("127.0.0.1", self.mcp_port), timeout=0.2):
-                        port_ready = True
-                        break
-                except OSError:
-                    await asyncio.sleep(0.15)
+            self._spawn_mcp_subprocess()
+            port_ready = await self._wait_mcp_ready()
             if not port_ready:
                 tail = self._read_mcp_log_tail()
                 await self.close()
@@ -180,15 +269,7 @@ class AgentService:
                     f"MCP 工具服务启动超时或提前退出（端口 {self.mcp_port}）。\n"
                     f"最近日志：\n{tail}\n（完整日志见 {self._mcp_log_file}）"
                 )
-            conn_cfg = {
-                "refund": {
-                    "transport": "http",
-                    "url": f"http://127.0.0.1:{self.mcp_port}/mcp",
-                    "headers": {"Authorization": f"Bearer {self._mcp_auth_token}"},
-                    "httpx_client_factory": _loopback_httpx_client_factory,
-                    "terminate_on_close": False,
-                }
-            }
+            conn_cfg = self._http_conn_cfg()
         else:
             env = dict(os.environ, **shared_env)
             conn_cfg = {
@@ -235,6 +316,8 @@ class AgentService:
             model=model, mcp_tools=mcp_tools, checkpointer=self.checkpointer,
             settings=self.s, repo=self.repo, bitable_mirror=self.bitable_mirror,
         )
+        if self.mcp_transport == "http" and self._mcp_supervisor_task is None:
+            self._mcp_supervisor_task = asyncio.create_task(self._mcp_supervise_loop(), name="mcp-supervisor")
 
     def _read_mcp_log_tail(self, lines: int = 20) -> str:
         try:
@@ -245,6 +328,14 @@ class AgentService:
             return "(无法读取日志文件)"
 
     async def close(self) -> None:
+        self._closing = True
+        if self._mcp_supervisor_task is not None:
+            self._mcp_supervisor_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._mcp_supervisor_task
+            self._mcp_supervisor_task = None
+        with suppress(Exception):
+            await self.bitable_mirror.drain(timeout=3.0)
         if self._checkpointer_cm is not None:
             with suppress(Exception):
                 await self._checkpointer_cm.__aexit__(None, None, None)
