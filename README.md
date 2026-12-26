@@ -102,7 +102,6 @@ GitHub Actions 每次 push 自动运行 gitleaks 密钥扫描、Python 3.11 / 3.
 
 ## 📚 更多文档
 
-- 简历文案模板与 25 道面试追问详解：[docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md)
 - 飞书开放平台保姆级配置指南：[docs/FEISHU_SETUP.md](docs/FEISHU_SETUP.md)
 - 安全模型设计与漏洞反馈：[SECURITY.md](SECURITY.md)
 - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
