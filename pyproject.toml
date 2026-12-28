@@ -24,7 +24,7 @@ classifiers = [
 dependencies = [
     # 锁定经过实测的主版本区间：mcp 2.x 移除了 mcp.shared.context.RequestContext，
     # 与 langchain-mcp-adapters 0.3.x 不兼容；CI 同样在该约束下全新安装验证。
-    "mcp>=1.12.0,<2.0.0",
+    "mcp>=1.12.0,<3.0.0",
     "langchain>=1.0.0,<2.0.0",
     "langchain-core>=1.0.0,<2.0.0",
     "langchain-openai>=1.0.0,<2.0.0",
